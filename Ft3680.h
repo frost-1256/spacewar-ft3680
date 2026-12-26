@@ -89,6 +89,11 @@ typedef struct _DEVICE_CONTEXT {
     ULONG       SpbListBufferSize;
     UCHAR       TxHead[FT_SPI_HEAD_LEN];
     UCHAR       RxData[FT_REPORT_DATA_LEN + 2];   /* data + CRC16 */
+    UCHAR       FdTxBuf[FT_SPI_MAX_FRAME];        /* full-duplex TX scratch */
+    UCHAR       FdRxBuf[FT_SPI_MAX_FRAME];        /* full-duplex RX scratch */
+    BOOLEAN     SpbUseSequenceFallback;           /* TRUE if FULL_DUPLEX unsupported */
+    BOOLEAN     SpbModeLogged;
+    ULONG       IrqCount;
 
     /* HID pending reads (manual queue) */
     WDFQUEUE    HidReadQueue;

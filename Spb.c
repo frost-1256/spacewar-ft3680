@@ -63,14 +63,14 @@ FtOpenConnectionTarget(_In_ WDFDEVICE Device, _In_ PCM_PARTIAL_RESOURCE_DESCRIPT
         return status;
     }
     WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&openParams, &path,
-                                                STANDARD_RIGHTS_ALL);
+                                                GENERIC_READ | GENERIC_WRITE);
     openParams.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
     status = WdfIoTargetOpen(target, &openParams);
     if (!NT_SUCCESS(status)) {
         NTSTATUS status2;
         WdfIoTargetClose(target);
         WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&openParams, &path,
-                                                    GENERIC_READ | GENERIC_WRITE);
+                                                    STANDARD_RIGHTS_ALL);
         openParams.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
         status2 = WdfIoTargetOpen(target, &openParams);
         if (NT_SUCCESS(status2)) {
@@ -153,14 +153,32 @@ SpbExecute(_In_ PDEVICE_CONTEXT Ctx,
 {
     PSPB_TRANSFER_LIST list = (PSPB_TRANSFER_LIST)Ctx->SpbListBuffer;
     WDF_MEMORY_DESCRIPTOR inDesc;
+    ULONG listSize;
     ULONG i;
     NTSTATUS status;
 
     if (Ctx->UseBb) {
         return BbExecute(Ctx, EntryCount, Dirs, Bufs, Lens);
     }
+    if (Ctx->SpbTarget == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
 
-    RtlZeroMemory(list, Ctx->SpbListBufferSize);
+    /* Fast path: single write entry uses standard WdfIoTargetSendWriteSynchronously */
+    if (EntryCount == 1 && Dirs[0] == SpbTransferDirectionToDevice) {
+        WDF_MEMORY_DESCRIPTOR writeDesc;
+        WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&writeDesc, Bufs[0], Lens[0]);
+        status = WdfIoTargetSendWriteSynchronously(Ctx->SpbTarget, NULL,
+                                                   &writeDesc, NULL, NULL, NULL);
+        if (NT_SUCCESS(status)) {
+            KeStallExecutionProcessor(FT_CS_GAP_US);
+        }
+        return status;
+    }
+
+    listSize = sizeof(SPB_TRANSFER_LIST) +
+               ((EntryCount > 1) ? (EntryCount - 1) * sizeof(SPB_TRANSFER_LIST_ENTRY) : 0);
+    RtlZeroMemory(list, listSize);
     SPB_TRANSFER_LIST_INIT(list, EntryCount);
 
     for (i = 0; i < EntryCount; i++) {
@@ -168,11 +186,75 @@ SpbExecute(_In_ PDEVICE_CONTEXT Ctx,
             Dirs[i], 0, Bufs[i], Lens[i]);
     }
 
-    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&inDesc, list, Ctx->SpbListBufferSize);
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&inDesc, list, listSize);
     status = WdfIoTargetSendIoctlSynchronously(Ctx->SpbTarget, NULL,
                                                IOCTL_SPB_EXECUTE_SEQUENCE,
                                                &inDesc, NULL, NULL, NULL);
+    if (NT_SUCCESS(status)) {
+        KeStallExecutionProcessor(FT_CS_GAP_US);
+    }
     return status;
+}
+
+/* Full-duplex hardware SPI read: mirrors Linux focaltech_touch spi_sync().
+   Sends 7-byte header + (DataLen+2) dummy zeros in one continuous CS-low
+   transfer, capturing RxData from offset 7. Falls back to EXECUTE_SEQUENCE
+   if the SPB controller does not support IOCTL_SPB_FULL_DUPLEX. */
+static NTSTATUS
+SpbReadFullDuplexOrSeq(_In_ PDEVICE_CONTEXT Ctx,
+                       _In_reads_(FT_SPI_HEAD_LEN) PUCHAR Head,
+                       _Out_writes_(RxLen) PUCHAR RxOut,
+                       _In_ ULONG RxLen)
+{
+    ULONG totalLen = FT_SPI_HEAD_LEN + RxLen;
+    NTSTATUS status;
+
+    if (!Ctx->SpbUseSequenceFallback && totalLen <= sizeof(Ctx->FdTxBuf)) {
+        SPB_TRANSFER_LIST_AND_ENTRIES(2) fdList;
+        WDF_MEMORY_DESCRIPTOR inDesc;
+
+        RtlZeroMemory(Ctx->FdTxBuf, totalLen);
+        RtlCopyMemory(Ctx->FdTxBuf, Head, FT_SPI_HEAD_LEN);
+        RtlZeroMemory(Ctx->FdRxBuf, totalLen);
+
+        RtlZeroMemory(&fdList, sizeof(fdList));
+        SPB_TRANSFER_LIST_INIT(&fdList.List, 2);
+        fdList.List.Transfers[0] = SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(
+            SpbTransferDirectionToDevice, 0, Ctx->FdTxBuf, totalLen);
+        fdList.ExtraTransfers[0] = SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(
+            SpbTransferDirectionFromDevice, 0, Ctx->FdRxBuf, totalLen);
+
+        WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&inDesc, &fdList, sizeof(fdList));
+        status = WdfIoTargetSendIoctlSynchronously(Ctx->SpbTarget, NULL,
+                                                   IOCTL_SPB_FULL_DUPLEX,
+                                                   &inDesc, NULL, NULL, NULL);
+        if (NT_SUCCESS(status)) {
+            if (!Ctx->SpbModeLogged) {
+                FtLog(Ctx, "spb: hardware IOCTL_SPB_FULL_DUPLEX succeeded (rx3=0x%02X)",
+                      Ctx->FdRxBuf[3]);
+                Ctx->SpbModeLogged = TRUE;
+            }
+            RtlCopyMemory(RxOut, &Ctx->FdRxBuf[FT_SPI_HEAD_LEN], RxLen);
+            KeStallExecutionProcessor(FT_CS_GAP_US);
+            return STATUS_SUCCESS;
+        }
+        FtLog(Ctx, "spb: IOCTL_SPB_FULL_DUPLEX returned 0x%08X -> trying EXECUTE_SEQUENCE",
+              status);
+        Ctx->SpbUseSequenceFallback = TRUE;
+    }
+
+    {
+        SPB_TRANSFER_DIRECTION dirs[2] = { SpbTransferDirectionToDevice,
+                                           SpbTransferDirectionFromDevice };
+        PUCHAR bufs[2] = { Head, RxOut };
+        ULONG lens[2] = { FT_SPI_HEAD_LEN, RxLen };
+        status = SpbExecute(Ctx, 2, dirs, bufs, lens);
+        if (NT_SUCCESS(status) && !Ctx->SpbModeLogged) {
+            FtLog(Ctx, "spb: hardware IOCTL_SPB_EXECUTE_SEQUENCE succeeded");
+            Ctx->SpbModeLogged = TRUE;
+        }
+        return status;
+    }
 }
 
 /* Framed register write (spec SS1.3). WriteBuf[0] = register address. */
@@ -217,20 +299,18 @@ FtBusWrite(_In_ PDEVICE_CONTEXT Ctx, _In_reads_(WriteLen) PUCHAR WriteBuf, _In_ 
 }
 
 /* Framed write for payloads too large for FtBusWrite's fixed frame
-   buffer (the FW download's 32 KiB PRAM packets). Same framing,
-   but the head and the caller's data go out as two entries of one
-   sequence, so CS stays asserted and nothing is copied. */
+   buffer (the FW download's PRAM packets). On hardware SPB, packs header
+   and payload into one contiguous buffer for a single atomic SPI write
+   (CS held continuously, zero inter-entry gap). */
 NTSTATUS
 FtBusWriteLarge(_In_ PDEVICE_CONTEXT Ctx, _In_reads_(WriteLen) PUCHAR WriteBuf,
                 _In_ ULONG WriteLen)
 {
     UCHAR head[FT_SPI_HEAD_LEN];
     ULONG dataLen = WriteLen - 1;
-    SPB_TRANSFER_DIRECTION dirs[2] = { SpbTransferDirectionToDevice,
-                                       SpbTransferDirectionToDevice };
-    PUCHAR bufs[2];
-    ULONG lens[2];
+    ULONG totalLen = FT_SPI_HEAD_LEN + dataLen;
     NTSTATUS status = STATUS_DEVICE_NOT_READY;
+    PUCHAR contig = NULL;
     int attempt;
 
     if (WriteLen < 1 || dataLen > 0xFFFF) {
@@ -243,18 +323,41 @@ FtBusWriteLarge(_In_ PDEVICE_CONTEXT Ctx, _In_reads_(WriteLen) PUCHAR WriteBuf,
     head[3] = (UCHAR)(dataLen & 0xFF);
     head[4] = head[5] = head[6] = 0;              /* dummy bytes */
 
-    bufs[0] = head;         lens[0] = FT_SPI_HEAD_LEN;
-    bufs[1] = &WriteBuf[1]; lens[1] = dataLen;
+    if (!Ctx->UseBb) {
+        contig = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, totalLen, FT_POOL_TAG);
+        if (contig == NULL) {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        RtlCopyMemory(contig, head, FT_SPI_HEAD_LEN);
+        if (dataLen > 0) {
+            RtlCopyMemory(contig + FT_SPI_HEAD_LEN, &WriteBuf[1], dataLen);
+        }
+    }
 
     KeWaitForSingleObject(&Ctx->BusMutex, Executive, KernelMode, FALSE, NULL);
     for (attempt = 0; attempt < SPB_RETRY_COUNT; attempt++) {
-        status = SpbExecute(Ctx, 2, dirs, bufs, lens);
+        if (!Ctx->UseBb) {
+            SPB_TRANSFER_DIRECTION dir = SpbTransferDirectionToDevice;
+            PUCHAR buf = contig;
+            ULONG len = totalLen;
+            status = SpbExecute(Ctx, 1, &dir, &buf, &len);
+        } else {
+            SPB_TRANSFER_DIRECTION dirs[2] = { SpbTransferDirectionToDevice,
+                                               SpbTransferDirectionToDevice };
+            PUCHAR bufs[2] = { head, &WriteBuf[1] };
+            ULONG lens[2] = { FT_SPI_HEAD_LEN, dataLen };
+            status = SpbExecute(Ctx, 2, dirs, bufs, lens);
+        }
         if (NT_SUCCESS(status)) {
             break;
         }
         KeStallExecutionProcessor(FT_CS_GAP_US);
     }
     KeReleaseMutex(&Ctx->BusMutex, FALSE);
+
+    if (contig != NULL) {
+        ExFreePoolWithTag(contig, FT_POOL_TAG);
+    }
     return status;
 }
 
@@ -282,7 +385,11 @@ FtBusRead(_In_ PDEVICE_CONTEXT Ctx, _In_ UCHAR Address,
     KeWaitForSingleObject(&Ctx->BusMutex, Executive, KernelMode, FALSE, NULL);
     for (attempt = 0; attempt < SPB_RETRY_COUNT; attempt++) {
         RtlZeroMemory(Ctx->RxData, DataLen + 2);
-        status = SpbExecute(Ctx, 2, dirs, bufs, lens);
+        if (!Ctx->UseBb) {
+            status = SpbReadFullDuplexOrSeq(Ctx, Ctx->TxHead, Ctx->RxData, DataLen + 2);
+        } else {
+            status = SpbExecute(Ctx, 2, dirs, bufs, lens);
+        }
         if (NT_SUCCESS(status)) {
             USHORT crcCalc = FtCrcKermit(Ctx->RxData, DataLen);
             USHORT crcRead = (USHORT)((Ctx->RxData[DataLen + 1] << 8) |
@@ -291,9 +398,11 @@ FtBusRead(_In_ PDEVICE_CONTEXT Ctx, _In_ UCHAR Address,
                 RtlCopyMemory(Data, Ctx->RxData, DataLen);
                 break;
             }
-            FtLog(Ctx, "crc fail: raw %02X %02X %02X %02X %02X %02X calc %04X read %04X",
-                  Ctx->RxData[0], Ctx->RxData[1], Ctx->RxData[2], Ctx->RxData[3],
-                  Ctx->RxData[4], Ctx->RxData[5], crcCalc, crcRead);
+            if (Ctx->FrameLogCount < 5 || !Ctx->BroughtUpOnce) {
+                FtLog(Ctx, "crc fail: raw %02X %02X %02X %02X %02X %02X calc %04X read %04X",
+                      Ctx->RxData[0], Ctx->RxData[1], Ctx->RxData[2], Ctx->RxData[3],
+                      Ctx->RxData[4], Ctx->RxData[5], crcCalc, crcRead);
+            }
             status = STATUS_CRC_ERROR;
         }
         KeStallExecutionProcessor(FT_CS_GAP_US);

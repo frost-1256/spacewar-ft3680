@@ -36,7 +36,7 @@
 #define FT_ROMBOOT_ECC            0xCC
 #define FT_ROMBOOT_ECC_READ       0xCD
 
-#define FT_FW_PACKET_SIZE         (32 * 1024 - 16)
+#define FT_FW_PACKET_SIZE         (4 * 1024)      /* 4 KiB: safe for QUPv3 GPI DMA & fast at 6 MHz */
 #define FT_FW_MAX_SIZE            (128 * 1024)
 #define FT_FW_MIN_SIZE            0x120
 #define FT_FW_APP_INFO_OFFSET     0x100
@@ -193,8 +193,10 @@ FtFwWritePramOnce(_In_ PDEVICE_CONTEXT Ctx, _In_reads_(Len) PUCHAR Image,
                   i, plen, status);
             return status;
         }
-        FtLog(Ctx, "fw: pram pkt %lu/%lu written (%lu bytes)",
-              i + 1, packets, plen);
+        if (i == 0 || (i + 1) == packets) {
+            FtLog(Ctx, "fw: pram pkt %lu/%lu written (%lu bytes)",
+                  i + 1, packets, plen);
+        }
     }
 
     /* ECC over the whole PRAM range (ecclen_max 128 KiB >= Len). */

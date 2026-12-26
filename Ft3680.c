@@ -178,6 +178,28 @@ FtChipBringUp(_In_ PDEVICE_CONTEXT Ctx)
         /* fts_reset_proc(ts, 200): the ROM needs ~200 ms after release. */
         FtDelayMs(200 + attempt * 50);
 
+        /* Fast path: if app firmware is already running in PRAM (e.g. live
+           driver restart or warm resume), reg 0xA3 reads 0x56 and reg 0xD0
+           reads 0x00, whereas ROMBOOT-only cmd 0x90 would return 00 00. */
+        {
+            UCHAR a3 = 0, a6 = 0, d0 = 0xFF;
+            NTSTATUS stA3 = FtBusRead(Ctx, FT_REG_CHIP_ID, &a3, 1);
+            NTSTATUS stA6 = FtBusRead(Ctx, 0xA6, &a6, 1);
+            NTSTATUS stD0 = FtBusRead(Ctx, 0xD0, &d0, 1);
+            FtLog(Ctx, "pre-check attempt %d: A3=%02X(%08X) A6=%02X(%08X) D0=%02X(%08X)",
+                  attempt, a3, stA3, a6, stA6, d0, stD0);
+            if (NT_SUCCESS(stA3) && a3 == FT_ID_ROM_H &&
+                NT_SUCCESS(stD0) && d0 == 0x00) {
+                UCHAR workMode[2] = { 0x00, 0x00 };
+                Ctx->BootId[0] = a3;
+                Ctx->BootId[1] = a6;
+                (VOID)FtBusWrite(Ctx, workMode, sizeof(workMode));
+                FtLog(Ctx, "app fw already running (A3=%02X A6=%02X), skipping PRAM download",
+                      a3, a6);
+                return STATUS_SUCCESS;
+            }
+        }
+
         status = FtReadBootId(Ctx, id);
         FtLog(Ctx, "bootid attempt %d: status 0x%08X id %02X %02X",
               attempt, status, id[0], id[1]);

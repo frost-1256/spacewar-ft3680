@@ -9,39 +9,44 @@ Tap, release and long-press (press-and-hold) work. Verified on real hardware
 
 ## Why this driver looks the way it does
 
-The FT3680 hangs off a QUP SPI slave (SE5 / SPI13) that Windows' SPB stack
-refuses to open on this platform, so the driver **bit-bangs SPI through the
-TLMM GPIO registers** (phys 0x0F100000; MOSI 53 / MISO 52 / CLK 54 / CS 55).
+The FT3680 hangs off Qualcomm's **QUP1 SE5 hardware SPI controller** (`\_SB.SP14`,
+`qcspi7325.sys`, 6 MHz). Earlier bring-up builds bit-banged SPI over TLMM GPIO52–55
+and polled GPIO81 every 10 ms; as of **2026-12-27 (`v24.0.0.2`)** the driver uses
+**native hardware SPI (`IOCTL_SPB_FULL_DUPLEX`)** and **native hardware `GpioInt`
+interrupts (GPIO81 at `PASSIVE_LEVEL`)**, keeping bit-banging and 10 ms polling
+strictly as automatic fallbacks if SPB or `GpioInt` is unavailable.
 Highlights:
 
+- **Native 6 MHz hardware SPI (`SPB-FD`)**: opens `\_SB.SP14` (`GENERIC_READ | GENERIC_WRITE`)
+  and performs continuous-CS full-duplex transactions (`IOCTL_SPB_FULL_DUPLEX`, with
+  `IOCTL_SPB_EXECUTE_SEQUENCE` fallback) matching Linux `focaltech_touch` `spi_sync()`.
+  Writes pack the 7-byte SPI V2 header + payload into a single contiguous write
+  (`WdfIoTargetSendWriteSynchronously`). Because `qcspi7325.sys` natively owns
+  GPIO52–55 (`mux=1` / `qup15`), PnP rescans no longer fight over pin muxing.
+- **Native hardware `GpioInt` IRQ (GPIO81)**: connects the ACPI `GpioInt` at
+  `PASSIVE_LEVEL` (`InterruptRaw` + `InterruptTranslated` + `PassiveHandling = TRUE` +
+  `WDF_NO_OBJECT_ATTRIBUTES`, fixing the earlier `0xC020020F`
+  `STATUS_WDF_PARENT_ASSIGNMENT_NOT_ALLOWED` error). Zero idle polling timers.
 - **Framed SPI V2 protocol** with CRC-16/Kermit, as documented from the
   LineageOS `focaltech_touch` driver (see References).
-- **Host firmware download on every boot**: the FT3680 boots into ROM and its
+- **Fast host firmware download on cold boot**: the FT3680 boots into ROM and its
   application firmware is volatile, so the driver loads `C:\ft3680_fw.bin`
-  into PRAM at D0 entry (ECC-verified), then starts the app firmware.
+  into PRAM at D0 entry in 4 KiB packets (ECC-verified), then starts the app firmware.
+  On warm restarts where app firmware is already running (`A3=0x56, D0=0x00`), the
+  PRAM download is skipped cleanly.
 - **HID over `mshidkmdf`** (UpperFilters). Implements the IOCTL_HID_* surface
   including `IOCTL_HID_GET_STRING` — without it, hidclass silently refuses to
   adopt the device. The report descriptor is the Microsoft minimal 10-finger
   form (contact ID / tip / in-range / X / Y, 62-byte reports).
   *Do not add Tip Pressure*: a descriptor carrying it crashed the Windows
   shell (combase.dll fail-fast, E_INVALIDARG) on this stack.
-- **Polling, not interrupts**: the panel IRQ line (GPIO81) arrives configured
-  as an output and never signals, so a 10 ms timer polls it and drains frames.
 - **Ghost-contact filter**: with the ADSP subsystem running, the panel emits
   stuck records with raw pressure = 0 and raw area = 0; a record is dropped
   only after 4 consecutive all-zero frames for the same contact ID.
-- **Rescan-proof (auto pin restore)**: a PnP rescan (`pnputil /scan-devices`,
-  Device Manager rescan) re-muxes the bit-bang SPI pins GPIO52-55 and
-  silently kills communication with the chip. Before every bus transaction
-  the driver checks the four pin CTLs (`PinPolicy.h`); if they match the one
-  observed poisoned pattern, it restores them in place (rate-limited to
-  8 attempts per 10 s, logged to `C:\ft3680.log`). Healthy pins are only
-  read, and unknown configurations are never written.
+- **Automatic bit-bang fallback (`Gpio.c` / `PinPolicy.h`)**: retained solely as a
+  safety net if hardware SPB bring-up fails on older DSDT/driver configurations.
 - **Power is not the driver's job**: the touch rails (pm8350c ldo3 2.8 V /
-  ldo8 1.8 V) are voted on by the UEFI before Windows starts. Some subsystem
-  starts (e.g. Qualcomm Subsystem Manager) still kill touch mid-session for
-  reasons unrelated to the pin re-mux above. See the Mu-Silicium fork's
-  Status/issues for the current state of that problem.
+  ldo8 1.8 V) are voted on by the UEFI before Windows starts.
 
 ## Requirements
 

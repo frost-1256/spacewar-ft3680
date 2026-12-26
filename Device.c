@@ -20,9 +20,8 @@ FtEvtPrepareHardware(_In_ WDFDEVICE Device,
     ULONG connSeen = 0;
     ULONG i;
     NTSTATUS status = STATUS_SUCCESS;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR intRaw = NULL;
     PCM_PARTIAL_RESOURCE_DESCRIPTOR intTrans = NULL;
-
-    UNREFERENCED_PARAMETER(ResourcesRaw);
 
     /* Scratch for SPB_TRANSFER_LIST with two entries. */
     ctx->SpbListBufferSize = sizeof(SPB_TRANSFER_LIST) + sizeof(SPB_TRANSFER_LIST_ENTRY);
@@ -57,12 +56,15 @@ FtEvtPrepareHardware(_In_ WDFDEVICE Device,
                     status = STATUS_SUCCESS;
                 }
             } else if (connSeen >= 2 && connSeen <= 5) {
-                /* Bit-bang SPI pins (ACPI v9): MOSI, MISO, CLK, CS. */
-                status = BbOpenTarget(Device, ctx, desc, connSeen - 2);
-                if (!NT_SUCCESS(status)) {
-                    FtLog(ctx, "BbOpenTarget %lu failed 0x%08X (continuing)",
-                          connSeen - 2, status);
-                    status = STATUS_SUCCESS;
+                /* Bit-bang SPI pins (ACPI v9): only open if SPB failed so
+                   GpioClx does not steal GPIO52-55 away from qcspi7325 (SP14). */
+                if (ctx->SpbTarget == NULL) {
+                    status = BbOpenTarget(Device, ctx, desc, connSeen - 2);
+                    if (!NT_SUCCESS(status)) {
+                        FtLog(ctx, "BbOpenTarget %lu failed 0x%08X (continuing)",
+                              connSeen - 2, status);
+                        status = STATUS_SUCCESS;
+                    }
                 }
             }
             connSeen++;
@@ -70,6 +72,7 @@ FtEvtPrepareHardware(_In_ WDFDEVICE Device,
 
         case CmResourceTypeInterrupt:
             intTrans = desc;
+            intRaw = WdfCmResourceListGetDescriptor(ResourcesRaw, i);
             break;
 
         default:
@@ -77,44 +80,41 @@ FtEvtPrepareHardware(_In_ WDFDEVICE Device,
         }
     }
 
-    if (ctx->SpbTarget == NULL) {
-        FtLog(ctx, "SPB not open yet; will retry at D0");
-    }
-
+    /* Always map TLMM for reset pin (GPIO105) and diagnostic pin CTL readback,
+       but prefer hardware SPB (qcspi7325 SP14) whenever SpbTarget opened! */
     {
         NTSTATUS tstatus = TlmmInit(ctx);
-        ctx->UseBb = NT_SUCCESS(tstatus);
-        FtLog(ctx, "tlmm init -> 0x%08X, UseBb %d", tstatus, ctx->UseBb);
+        ctx->UseBb = (ctx->SpbTarget == NULL) && NT_SUCCESS(tstatus);
+        FtLog(ctx, "transport: SpbTarget=%p tlmm=0x%08X -> initial UseBb=%d",
+              ctx->SpbTarget, tstatus, ctx->UseBb);
     }
 
-    /* Interrupt for the GpioInt line (GPIO81, edge / active-low per _CRS). */
-    if (intTrans != NULL) {
+    /* Interrupt for the GpioInt line (GPIO81, edge / active-low per _CRS).
+       GpioClx interrupts require InterruptRaw, PassiveHandling=TRUE, and
+       WDF_NO_OBJECT_ATTRIBUTES (setting ParentObject returns 0xC020020F). */
+    if (intTrans != NULL && intRaw != NULL) {
         WDF_INTERRUPT_CONFIG intConfig;
-        WDF_OBJECT_ATTRIBUTES intAttrs;
 
         WDF_INTERRUPT_CONFIG_INIT(&intConfig, FtEvtInterruptIsr, NULL);
+        intConfig.InterruptRaw = intRaw;
         intConfig.InterruptTranslated = intTrans;
-        intConfig.InterruptRaw = NULL;
+        intConfig.PassiveHandling = TRUE;
 
-        WDF_OBJECT_ATTRIBUTES_INIT(&intAttrs);
-        intAttrs.ParentObject = Device;
-        status = WdfInterruptCreate(Device, &intConfig, &intAttrs, &ctx->Interrupt);
-        if (!NT_SUCCESS(status)) {
-            /* Non-fatal for now: bring-up and SPB probing proceed without
-               the IRQ (frames can be polled as a fallback). */
-            FtLog(ctx, "WdfInterruptCreate failed 0x%08X (continuing)", status);
+        status = WdfInterruptCreate(Device, &intConfig, WDF_NO_OBJECT_ATTRIBUTES,
+                                    &ctx->Interrupt);
+        if (NT_SUCCESS(status)) {
+            FtLog(ctx, "irq: GpioInt (GPIO81) connected at PASSIVE_LEVEL!");
+        } else {
+            FtLog(ctx, "WdfInterruptCreate failed 0x%08X (falling back to poll timer)", status);
             ctx->Interrupt = NULL;
             status = STATUS_SUCCESS;
         }
     } else {
-        FtLog(ctx, "WARNING: no interrupt resource; touch will not report");
+        FtLog(ctx, "WARNING: no interrupt resource; falling back to poll timer");
     }
 
-    /* Poll fallback for the touch INT line (GPIO81, active low):
-       the GpioInt above does not connect on this platform, so
-       watch the pad directly via TLMM at 10 ms cadence and feed
-       the same work-item path the ISR uses. */
-    {
+    /* Poll fallback ONLY if hardware GpioInt failed to connect. */
+    if (ctx->Interrupt == NULL) {
         WDF_TIMER_CONFIG timerConfig;
         WDF_OBJECT_ATTRIBUTES timerAttrs;
 
@@ -251,6 +251,10 @@ FtEvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
     PDEVICE_CONTEXT ctx = DeviceGetContext(WdfInterruptGetDevice(Interrupt));
     UNREFERENCED_PARAMETER(MessageID);
 
+    ctx->IrqCount++;
+    if (ctx->IrqCount == 1) {
+        FtLog(ctx, "irq: FIRST hardware GpioInt (GPIO81) received!");
+    }
     if (ctx->HardwareStopping || ctx->State != FtStateReady) {
         return TRUE;   /* claim it; nothing to read yet */
     }
@@ -327,12 +331,30 @@ FtEvtBringUpWorkItem(_In_ WDFWORKITEM WorkItem)
     }
 
     if (!ctx->BroughtUpOnce) {
-        if (ctx->UseBb) {
+        ULONGLONG t0 = KeQueryInterruptTime();
+        if (!ctx->UseBb) {
+            FtLog(ctx, "bring-up: attempting HARDWARE SPB (SP14 qcspi7325)...");
+            status = FtChipBringUp(ctx);
+            if (NT_SUCCESS(status)) {
+                ULONGLONG ms = (KeQueryInterruptTime() - t0) / 10000ULL;
+                FtLog(ctx, "bring-up: HARDWARE SPB SUCCEEDED in %llu ms!", ms);
+                ctx->BroughtUpOnce = TRUE;
+            } else if (ctx->TlmmBase != NULL) {
+                FtLog(ctx, "bring-up: HARDWARE SPB failed 0x%08X -> automatic bit-bang fallback",
+                      status);
+                ctx->UseBb = TRUE;
+                (VOID)FtBbPinScan(ctx);
+                status = FtChipBringUp(ctx);
+                if (NT_SUCCESS(status)) {
+                    ctx->BroughtUpOnce = TRUE;
+                }
+            }
+        } else {
             (VOID)FtBbPinScan(ctx);
-        }
-        status = FtChipBringUp(ctx);
-        if (NT_SUCCESS(status)) {
-            ctx->BroughtUpOnce = TRUE;
+            status = FtChipBringUp(ctx);
+            if (NT_SUCCESS(status)) {
+                ctx->BroughtUpOnce = TRUE;
+            }
         }
     } else {
         /* Resume path for in-cell FT3680: no reset, just wait for the
@@ -348,28 +370,21 @@ FtEvtBringUpWorkItem(_In_ WDFWORKITEM WorkItem)
     ctx->UpPendingMask = 0;
     ctx->UpPendingAged = 0;
     ctx->LastFrameValid = FALSE;   /* always report the first frame */
-    FtLog(ctx, "bring-up done: status 0x%08X state %d bootid %02X %02X",
-          status, ctx->State, ctx->BootId[0], ctx->BootId[1]);
+    FtLog(ctx, "bring-up done: status 0x%08X state %d mode=%s irq=%s bootid %02X %02X",
+          status, ctx->State,
+          ctx->UseBb ? "BITBANG" : (ctx->SpbUseSequenceFallback ? "SPB-SEQ" : "SPB-FD"),
+          ctx->Interrupt ? "GpioInt" : "POLL10MS",
+          ctx->BootId[0], ctx->BootId[1]);
 
-    /* IRQ watch: if the FT3680 is powered and its firmware is running,
-       touching the panel drives GPIO81 low. Sample for ~20 s and log
-       every transition (user: touch/hold the screen during this). */
-    if (ctx->TlmmBase != NULL && !ctx->HardwareStopping) {
-        BOOLEAN prev = TlmmRead(ctx, 81);
-        int i;
-        FtLog(ctx, "irqwatch: start, GPIO81 in = %lu (touch the screen now)",
-              (ULONG)prev);
-        for (i = 0; i < 200; i++) {
-            BOOLEAN v;
-            if (ctx->HardwareStopping) break;
-            FtDelayMs(100);
-            v = TlmmRead(ctx, 81);
-            if (v != prev) {
-                FtLog(ctx, "irqwatch: GPIO81 -> %lu at ~%d ms", (ULONG)v, (i + 1) * 100);
-                prev = v;
-            }
-        }
-        FtLog(ctx, "irqwatch: end, GPIO81 in = %lu", (ULONG)prev);
+    /* Log TLMM pin CTLs read-only for verification (GPIO52-55 & GPIO81). */
+    if (ctx->TlmmBase != NULL) {
+        volatile ULONG* base = (volatile ULONG*)ctx->TlmmBase;
+        FtLog(ctx, "tlmm verify: 52=%08X 53=%08X 54=%08X 55=%08X 81=%08X",
+              READ_REGISTER_ULONG((volatile ULONG*)((PUCHAR)base + 52 * 0x1000)),
+              READ_REGISTER_ULONG((volatile ULONG*)((PUCHAR)base + 53 * 0x1000)),
+              READ_REGISTER_ULONG((volatile ULONG*)((PUCHAR)base + 54 * 0x1000)),
+              READ_REGISTER_ULONG((volatile ULONG*)((PUCHAR)base + 55 * 0x1000)),
+              READ_REGISTER_ULONG((volatile ULONG*)((PUCHAR)base + 81 * 0x1000)));
     }
 }
 
@@ -399,10 +414,10 @@ FtEvtTouchWorkItem(_In_ WDFWORKITEM WorkItem)
                in FtEvtTouchWorkItem). */
             HidBuildReport(ctx, points, pointCount);
             HidCompleteReadWithReport(ctx);
-            if (ctx->FrameLogCount < 200 || (ctx->FrameLogCount % 100) == 0) {
+            if (ctx->FrameLogCount < 5) {
                 ULONG i;
-                FtLog(ctx, "frame %lu fingers %u parsed %lu",
-                      ctx->FrameLogCount, fingerNum, pointCount);
+                FtLog(ctx, "frame %lu fingers %u parsed %lu (irq=%lu)",
+                      ctx->FrameLogCount, fingerNum, pointCount, ctx->IrqCount);
                 for (i = 0; i < pointCount; i++) {
                     FtLog(ctx, "  pt id %u flag %u x %u y %u p %u a %u",
                           points[i].Id, points[i].Flag, points[i].X,
@@ -411,34 +426,27 @@ FtEvtTouchWorkItem(_In_ WDFWORKITEM WorkItem)
             }
             ctx->FrameLogCount++;
         } else {
-            /* No new frame latched: end of burst. */
-            /* Diagnostic: show WHY a read produced no frame (status +
-               the first raw payload bytes), capped to stay readable. */
             static LONG failLogCount = 0;
             LONG n = InterlockedIncrement(&failLogCount);
-            if (n <= 40 || (n % 50) == 0) {
+            if (n <= 5) {
                 FtLog(ctx, "frame read failed 0x%08X raw %02X %02X %02X %02X %02X %02X int %lu",
                       status, ctx->RxData[0], ctx->RxData[1], ctx->RxData[2],
                       ctx->RxData[3], ctx->RxData[4], ctx->RxData[5],
                       (ULONG)(ctx->TlmmBase ? (TlmmRead(ctx, 81) ? 1 : 0) : 9));
             }
-            if ((n % 50) == 0) {
-                /* Liveness probe on failure streaks: is the app
-                   still answering register reads? */
-                UCHAR a3 = 0, a6 = 0;
-                (VOID)FtBusRead(ctx, 0xA3, &a3, 1);
-                (VOID)FtBusRead(ctx, 0xA6, &a6, 1);
-                FtLog(ctx, "chip alive check: A3 %02X A6 %02X", a3, a6);
-            }
         }
 
         if (InterlockedCompareExchange(&ctx->TouchReadAgain, 0, 0) == 0) {
-            /* Nobody re-asked. But if the last read produced a
-               frame, the chip latches a fresh one every scan
-               cycle while the finger is down: keep draining so a
-               drag/scroll becomes a continuous report stream
-               instead of one frame per poll tick. A failed read
-               (no new frame latched) ends the burst. */
+            /* In hardware GpioInt mode, the chip pulses GPIO81 on every
+               new scan frame (~120 Hz): exit cleanly unless INT is still low.
+               In poll fallback mode, drain back-to-back frames as before. */
+            if (ctx->Interrupt != NULL) {
+                if (ctx->TlmmBase != NULL && !TlmmRead(ctx, 81) &&
+                    ++drain < 16 && !ctx->HardwareStopping) {
+                    continue;
+                }
+                break;
+            }
             if (NT_SUCCESS(status) && ++drain < 512 &&
                 !ctx->HardwareStopping) {
                 FtDelayMs(4);
