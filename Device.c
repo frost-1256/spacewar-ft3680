@@ -129,6 +129,24 @@ FtEvtPrepareHardware(_In_ WDFDEVICE Device,
         }
     }
 
+    /* One-shot 50ms release watchdog (only armed while ActiveMask != 0):
+       prevents stuck contacts / accidental press-and-hold right-click if a
+       final lift-up IRQ edge is ever missed, with zero idle CPU wakeups. */
+    {
+        WDF_TIMER_CONFIG wdConfig;
+        WDF_OBJECT_ATTRIBUTES wdAttrs;
+
+        WDF_TIMER_CONFIG_INIT(&wdConfig, FtEvtReleaseWatchdogTimer);
+        WDF_OBJECT_ATTRIBUTES_INIT(&wdAttrs);
+        wdAttrs.ParentObject = Device;
+        status = WdfTimerCreate(&wdConfig, &wdAttrs, &ctx->ReleaseWatchdogTimer);
+        if (!NT_SUCCESS(status)) {
+            FtLog(ctx, "ReleaseWatchdogTimer create failed 0x%08X", status);
+            ctx->ReleaseWatchdogTimer = NULL;
+            status = STATUS_SUCCESS;
+        }
+    }
+
     InterlockedExchange(&ctx->HardwareStopping, 0);
     return STATUS_SUCCESS;
 }
@@ -141,6 +159,9 @@ FtEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslate
 
     FtLog(ctx, "ReleaseHardware: entry (stopping + flushing work items)");
     InterlockedExchange(&ctx->HardwareStopping, 1);
+    if (ctx->ReleaseWatchdogTimer != NULL) {
+        WdfTimerStop(ctx->ReleaseWatchdogTimer, TRUE);
+    }
     if (ctx->TouchPollTimer != NULL) {
         WdfTimerStop(ctx->TouchPollTimer, TRUE);
     }
@@ -212,6 +233,9 @@ FtEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
     PDEVICE_CONTEXT ctx = DeviceGetContext(Device);
     UNREFERENCED_PARAMETER(TargetState);
     FtLog(ctx, "D0Exit: entry (target state %d)", (ULONG)TargetState);
+    if (ctx->ReleaseWatchdogTimer != NULL) {
+        WdfTimerStop(ctx->ReleaseWatchdogTimer, FALSE);
+    }
     if (ctx->TouchPollTimer != NULL) {
         WdfTimerStop(ctx->TouchPollTimer, FALSE);
     }
@@ -264,6 +288,22 @@ FtEvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
         InterlockedExchange(&ctx->TouchReadAgain, 1);
     }
     return TRUE;
+}
+
+VOID
+FtEvtReleaseWatchdogTimer(_In_ WDFTIMER Timer)
+{
+    PDEVICE_CONTEXT ctx = DeviceGetContext(WdfTimerGetParentObject(Timer));
+
+    if (ctx->HardwareStopping || ctx->State != FtStateReady) {
+        return;
+    }
+    InterlockedExchange(&ctx->WatchdogTriggered, 1);
+    if (InterlockedCompareExchange(&ctx->TouchReadInFlight, 1, 0) == 0) {
+        WdfWorkItemEnqueue(ctx->TouchWorkItem);
+    } else {
+        InterlockedExchange(&ctx->TouchReadAgain, 1);
+    }
 }
 
 VOID
@@ -399,21 +439,19 @@ FtEvtTouchWorkItem(_In_ WDFWORKITEM WorkItem)
         ULONG pointCount = 0;
         UCHAR fingerNum = 0;
         NTSTATUS status;
+        BOOLEAN fromWatchdog = (InterlockedExchange(&ctx->WatchdogTriggered, 0) != 0);
 
         InterlockedExchange(&ctx->TouchReadAgain, 0);
-        RtlZeroMemory(points, sizeof(points)); /* stable padding for the
-                                                  duplicate comparison */
+        RtlZeroMemory(points, sizeof(points));
         status = FtReadTouchFrame(ctx, points, &pointCount, &fingerNum);
         if (NT_SUCCESS(status)) {
             RtlCopyMemory(ctx->LastPoints, points,
                           pointCount * sizeof(FT_TOUCH_POINT));
             ctx->LastPointCount = pointCount;
             ctx->LastFrameValid = TRUE;
-            /* Report the frame exactly as parsed (simple
-               path: no debounce / dedupe - see git note
-               in FtEvtTouchWorkItem). */
-            HidBuildReport(ctx, points, pointCount);
-            HidCompleteReadWithReport(ctx);
+            if (HidBuildReport(ctx, points, pointCount)) {
+                HidCompleteReadWithReport(ctx);
+            }
             if (ctx->FrameLogCount < 5) {
                 ULONG i;
                 FtLog(ctx, "frame %lu fingers %u parsed %lu (irq=%lu)",
@@ -433,6 +471,29 @@ FtEvtTouchWorkItem(_In_ WDFWORKITEM WorkItem)
                       status, ctx->RxData[0], ctx->RxData[1], ctx->RxData[2],
                       ctx->RxData[3], ctx->RxData[4], ctx->RxData[5],
                       (ULONG)(ctx->TlmmBase ? (TlmmRead(ctx, 81) ? 1 : 0) : 9));
+            }
+            /* If the chip reports no active fingers (STATUS_DEVICE_NOT_READY,
+               not a transient CRC error) or the release watchdog fired and
+               could not read an active contact, synthesize clean UP records
+               so a finger can never stay stuck down. */
+            if (ctx->ActiveMask != 0 &&
+                (status == STATUS_DEVICE_NOT_READY || fromWatchdog)) {
+                ctx->WatchdogReleases++;
+                if (ctx->WatchdogReleases <= 5) {
+                    FtLog(ctx, "release guard: cleared stuck ActiveMask=0x%04X (st=0x%08X wd=%d count=%lu)",
+                          ctx->ActiveMask, status, fromWatchdog, ctx->WatchdogReleases);
+                }
+                HidReleaseAllActive(ctx);
+            }
+        }
+
+        /* Manage one-shot 50 ms release watchdog: armed ONLY while a finger
+           is down (ActiveMask != 0); stopped immediately when all fingers lift. */
+        if (ctx->ReleaseWatchdogTimer != NULL && !ctx->HardwareStopping) {
+            if (ctx->ActiveMask != 0) {
+                WdfTimerStart(ctx->ReleaseWatchdogTimer, WDF_REL_TIMEOUT_IN_MS(50));
+            } else {
+                WdfTimerStop(ctx->ReleaseWatchdogTimer, FALSE);
             }
         }
 

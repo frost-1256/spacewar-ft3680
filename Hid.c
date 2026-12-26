@@ -239,7 +239,7 @@ static const HID_DESCRIPTOR g_FtHidDescriptor = {
 };
 
 /* Build the current input report (incl. Report ID byte) into the context. */
-VOID
+BOOLEAN
 HidBuildReport(_In_ PDEVICE_CONTEXT Ctx, _In_ const FT_TOUCH_POINT* Points,
                _In_ ULONG PointCount)
 {
@@ -251,15 +251,22 @@ HidBuildReport(_In_ PDEVICE_CONTEXT Ctx, _In_ const FT_TOUCH_POINT* Points,
     RtlZeroMemory(Ctx->LastReport, sizeof(Ctx->LastReport));
     Ctx->LastReport[0] = FT_HID_REPORT_ID;
     for (i = 0; i < PointCount && i < FT_MAX_POINTS; i++) {
-        PUCHAR rec = &Ctx->LastReport[2 + out * FT_HID_CONTACT_LEN];
         BOOLEAN tip = (Points[i].Flag == 0 || Points[i].Flag == 2);
-        rec[0] = Points[i].Id;
-        rec[1] = tip ? 0x03 : 0x00;             /* Tip Switch + In Range */
-        rec[2] = (UCHAR)(Points[i].X & 0xFF);
-        rec[3] = (UCHAR)(Points[i].X >> 8);
-        rec[4] = (UCHAR)(Points[i].Y & 0xFF);
-        rec[5] = (UCHAR)(Points[i].Y >> 8);
-        out++;
+        /* Suppress duplicate UP records for contacts already released */
+        if (!tip && Points[i].Id < FT_MAX_POINTS &&
+            !(Ctx->ActiveMask & (1u << Points[i].Id))) {
+            continue;
+        }
+        {
+            PUCHAR rec = &Ctx->LastReport[2 + out * FT_HID_CONTACT_LEN];
+            rec[0] = Points[i].Id;
+            rec[1] = tip ? 0x03 : 0x00;             /* Tip Switch + In Range */
+            rec[2] = (UCHAR)(Points[i].X & 0xFF);
+            rec[3] = (UCHAR)(Points[i].X >> 8);
+            rec[4] = (UCHAR)(Points[i].Y & 0xFF);
+            rec[5] = (UCHAR)(Points[i].Y >> 8);
+            out++;
+        }
         if (Points[i].Id < FT_MAX_POINTS) {
             presentAny = (USHORT)(presentAny | (1u << Points[i].Id));
             if (tip) {
@@ -270,17 +277,13 @@ HidBuildReport(_In_ PDEVICE_CONTEXT Ctx, _In_ const FT_TOUCH_POINT* Points,
         }
     }
     /* Contacts that were down last frame but are absent now must
-       still get an explicit release record: if a frame is dropped
-       between the chip and us, the contact otherwise vanishes
-       without an UP, and the shell's pointer state machine is
-       left holding a stuck finger (a suspected cause of Explorer
-       / Start instability). Synthesize the UP at the last known
-       position. Total records stay <= 10 (IDs are 0..9). */
+       still get an explicit release record so the shell never holds
+       a stuck finger. */
     {
         USHORT vanished = (USHORT)(Ctx->ActiveMask & ~presentAny);
         ULONG id;
         for (id = 0; id < FT_MAX_POINTS; id++) {
-            if (vanished & (1u << id)) {
+            if ((vanished & (1u << id)) && out < FT_MAX_POINTS) {
                 PUCHAR rec = &Ctx->LastReport[2 + out * FT_HID_CONTACT_LEN];
                 rec[0] = (UCHAR)id;
                 rec[1] = 0x00;                  /* tip up, out of range */
@@ -293,9 +296,24 @@ HidBuildReport(_In_ PDEVICE_CONTEXT Ctx, _In_ const FT_TOUCH_POINT* Points,
         }
     }
     Ctx->ActiveMask = presentDown;
-    Ctx->LastReport[1] = (UCHAR)out;            /* Contact Count: records
-                                                   in this report */
+    if (out == 0) {
+        return FALSE;
+    }
+    Ctx->LastReport[1] = (UCHAR)out;
     Ctx->LastReportValid = TRUE;
+    return TRUE;
+}
+
+/* Synthesize clean UP records for every contact still in ActiveMask. */
+VOID
+HidReleaseAllActive(_In_ PDEVICE_CONTEXT Ctx)
+{
+    if (Ctx->ActiveMask == 0) {
+        return;
+    }
+    if (HidBuildReport(Ctx, NULL, 0)) {
+        HidCompleteReadWithReport(Ctx);
+    }
 }
 
 VOID

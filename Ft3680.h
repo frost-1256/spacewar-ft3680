@@ -101,10 +101,10 @@ typedef struct _DEVICE_CONTEXT {
     /* Work items */
     WDFWORKITEM BringUpWorkItem;
     WDFWORKITEM TouchWorkItem;
-    WDFTIMER    TouchPollTimer;     /* GPIO81 poll fallback: the ACPI
-                                       GpioInt does not connect on this
-                                       platform (WdfInterruptCreate
-                                       fails), so poll the INT line. */
+    WDFTIMER    TouchPollTimer;     /* GPIO81 poll fallback if GpioInt fails */
+    WDFTIMER    ReleaseWatchdogTimer; /* One-shot 50ms guard while ActiveMask!=0 */
+    volatile LONG WatchdogTriggered;
+    ULONG       WatchdogReleases;
     ULONG       PollTicks;          /* diagnostic cadence counter */
     LONG        IntLowLogged;       /* one-shot: INT fall observed */
     volatile LONG TouchReadInFlight;
@@ -186,6 +186,7 @@ EVT_WDF_INTERRUPT_ISR FtEvtInterruptIsr;
 EVT_WDF_WORKITEM FtEvtBringUpWorkItem;
 EVT_WDF_WORKITEM FtEvtTouchWorkItem;
 EVT_WDF_TIMER FtEvtTouchPollTimer;
+EVT_WDF_TIMER FtEvtReleaseWatchdogTimer;
 
 /* Spb.c */
 NTSTATUS FtOpenConnectionTarget(_In_ WDFDEVICE Device, _In_ PCM_PARTIAL_RESOURCE_DESCRIPTOR Conn, _Out_ WDFIOTARGET* Target);
@@ -218,7 +219,8 @@ extern const UCHAR g_FtHidReportDescriptor[];
 extern const ULONG g_FtHidReportDescriptorSize;
 VOID HidHandleIoctl(_In_ PDEVICE_CONTEXT Ctx, _In_ WDFREQUEST Request, _In_ ULONG IoControlCode, _In_ size_t InLen, _In_ size_t OutLen);
 VOID HidCompleteReadWithReport(_In_ PDEVICE_CONTEXT Ctx);
-VOID HidBuildReport(_In_ PDEVICE_CONTEXT Ctx, _In_ const FT_TOUCH_POINT* Points, _In_ ULONG PointCount);
+BOOLEAN HidBuildReport(_In_ PDEVICE_CONTEXT Ctx, _In_ const FT_TOUCH_POINT* Points, _In_ ULONG PointCount);
+VOID HidReleaseAllActive(_In_ PDEVICE_CONTEXT Ctx);
 
 /* ntddk.h in this kit does not declare the flush API; ntoskrnl exports it. */
 extern NTSTATUS ZwFlushBuffersFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock);
