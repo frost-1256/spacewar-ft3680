@@ -96,6 +96,7 @@ FtEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
     ctx->State = FtStateUninitialized;
     KeInitializeMutex(&ctx->LogMutex, 0);
     KeInitializeMutex(&ctx->BusMutex, 0);
+    KeInitializeMutex(&ctx->PowerMutex, 0);
     FtLog(ctx, "DeviceAdd ok");
 
     /* Default queue: HID IOCTLs from the mshidkmdf shim land here. */
@@ -132,6 +133,12 @@ FtEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
 
         WDF_WORKITEM_CONFIG_INIT(&workConfig, FtEvtTouchWorkItem);
         status = WdfWorkItemCreate(&workConfig, &workAttrs, &ctx->TouchWorkItem);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+
+        WDF_WORKITEM_CONFIG_INIT(&workConfig, FtEvtPowerWorkItem);
+        status = WdfWorkItemCreate(&workConfig, &workAttrs, &ctx->PowerWorkItem);
         if (!NT_SUCCESS(status)) {
             return status;
         }

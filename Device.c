@@ -9,6 +9,82 @@
 --*/
 #include "Ft3680.h"
 
+/* GUID_CONSOLE_DISPLAY_STATE {6fe69556-704a-47a0-8f24-c28d936fda47}:
+   0 = display off, 1 = display on, 2 = display dimmed. */
+static const GUID FT_GUID_CONSOLE_DISPLAY_STATE = {
+    0x6fe69556, 0x704a, 0x47a0,
+    { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
+};
+
+static NTSTATUS
+FtDisplayPowerCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context)
+{
+    PDEVICE_CONTEXT ctx = (PDEVICE_CONTEXT)Context;
+    ULONG state;
+
+    if (ctx == NULL || SettingGuid == NULL || Value == NULL ||
+        ValueLength < sizeof(ULONG) ||
+        !IsEqualGUID(SettingGuid, &FT_GUID_CONSOLE_DISPLAY_STATE)) {
+        return STATUS_SUCCESS;
+    }
+
+    state = *(PULONG)Value;
+    if (ctx->HardwareStopping) {
+        return STATUS_SUCCESS;
+    }
+
+    /* state == 0 -> display off (sleep touch); 1/2 -> display on/dimmed (wake touch). */
+    InterlockedExchange(&ctx->DisplayOff, (state == 0) ? 1 : 0);
+    if (ctx->PowerWorkItem != NULL) {
+        WdfWorkItemEnqueue(ctx->PowerWorkItem);
+    }
+    return STATUS_SUCCESS;
+}
+
+/* Quiesce touch work + release any held contacts + put FT3680 into sleep mode (0xA5=0x03).
+   Caller MUST NOT hold PowerMutex; must run at PASSIVE_LEVEL. */
+static VOID
+FtSuspendTouch(_In_ PDEVICE_CONTEXT Ctx, _In_ PCSTR Reason)
+{
+    /* Stop new ISR / watchdog work item enqueues first. */
+    Ctx->State = FtStateUninitialized;
+    if (Ctx->ReleaseWatchdogTimer != NULL) {
+        WdfTimerStop(Ctx->ReleaseWatchdogTimer, TRUE);
+    }
+    if (Ctx->TouchPollTimer != NULL) {
+        WdfTimerStop(Ctx->TouchPollTimer, TRUE);
+    }
+    if (Ctx->TouchWorkItem != NULL) {
+        WdfWorkItemFlush(Ctx->TouchWorkItem);
+    }
+
+    KeWaitForSingleObject(&Ctx->PowerMutex, Executive, KernelMode, FALSE, NULL);
+
+    /* Ensure no contact remains stuck down across screen-off / sleep. */
+    if (Ctx->ActiveMask != 0) {
+        FtLog(Ctx, "suspend(%s): releasing active contacts mask=0x%04X", Reason, Ctx->ActiveMask);
+        HidReleaseAllActive(Ctx);
+    }
+    Ctx->ActiveMask = 0;
+    Ctx->UpPendingMask = 0;
+    Ctx->UpPendingAged = 0;
+    Ctx->LastFrameValid = FALSE;
+
+    if (!Ctx->ChipSleeping && (Ctx->SpbTarget != NULL || Ctx->UseBb)) {
+        NTSTATUS st = FtChipSleep(Ctx);
+        Ctx->ChipSleeping = TRUE;
+        FtLog(Ctx, "suspend(%s): FtChipSleep -> 0x%08X", Reason, st);
+    } else {
+        FtLog(Ctx, "suspend(%s): already sleeping=%d", Reason, Ctx->ChipSleeping);
+    }
+
+    KeReleaseMutex(&Ctx->PowerMutex, FALSE);
+}
+
 NTSTATUS
 FtEvtPrepareHardware(_In_ WDFDEVICE Device,
                      _In_ WDFCMRESLIST ResourcesRaw,
@@ -148,6 +224,22 @@ FtEvtPrepareHardware(_In_ WDFDEVICE Device,
     }
 
     InterlockedExchange(&ctx->HardwareStopping, 0);
+    InterlockedExchange(&ctx->DeviceInD3, 1);   /* not in D0 until FtEvtD0Entry runs */
+    InterlockedExchange(&ctx->DisplayOff, 0);
+    ctx->ChipSleeping = FALSE;
+
+    status = PoRegisterPowerSettingCallback(
+        WdfDeviceWdmGetDeviceObject(Device),
+        &FT_GUID_CONSOLE_DISPLAY_STATE,
+        FtDisplayPowerCallback,
+        ctx,
+        &ctx->DisplayPowerHandle);
+    if (NT_SUCCESS(status)) {
+        FtLog(ctx, "power: registered GUID_CONSOLE_DISPLAY_STATE callback");
+    } else {
+        FtLog(ctx, "power: PoRegisterPowerSettingCallback failed 0x%08X (continuing)", status);
+        ctx->DisplayPowerHandle = NULL;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -159,11 +251,18 @@ FtEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslate
 
     FtLog(ctx, "ReleaseHardware: entry (stopping + flushing work items)");
     InterlockedExchange(&ctx->HardwareStopping, 1);
+    if (ctx->DisplayPowerHandle != NULL) {
+        PoUnregisterPowerSettingCallback(ctx->DisplayPowerHandle);
+        ctx->DisplayPowerHandle = NULL;
+    }
     if (ctx->ReleaseWatchdogTimer != NULL) {
         WdfTimerStop(ctx->ReleaseWatchdogTimer, TRUE);
     }
     if (ctx->TouchPollTimer != NULL) {
         WdfTimerStop(ctx->TouchPollTimer, TRUE);
+    }
+    if (ctx->PowerWorkItem != NULL) {
+        WdfWorkItemFlush(ctx->PowerWorkItem);
     }
     if (ctx->BringUpWorkItem != NULL) {
         WdfWorkItemFlush(ctx->BringUpWorkItem);
@@ -215,14 +314,11 @@ NTSTATUS
 FtEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
 {
     PDEVICE_CONTEXT ctx = DeviceGetContext(Device);
-    UNREFERENCED_PARAMETER(PreviousState);
     /* Bring-up does blocking SPI + file I/O: run it in the work item. */
-    FtLog(ctx, "D0Entry");
-    if (!ctx->HardwareStopping) {
+    InterlockedExchange(&ctx->DeviceInD3, 0);
+    FtLog(ctx, "D0Entry (prev=%d displayOff=%ld)", (ULONG)PreviousState, ctx->DisplayOff);
+    if (!ctx->HardwareStopping && !ctx->DisplayOff) {
         WdfWorkItemEnqueue(ctx->BringUpWorkItem);
-        if (ctx->TouchPollTimer != NULL) {
-            WdfTimerStart(ctx->TouchPollTimer, WDF_REL_TIMEOUT_IN_MS(50));
-        }
     }
     return STATUS_SUCCESS;
 }
@@ -231,19 +327,43 @@ NTSTATUS
 FtEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
 {
     PDEVICE_CONTEXT ctx = DeviceGetContext(Device);
-    UNREFERENCED_PARAMETER(TargetState);
     FtLog(ctx, "D0Exit: entry (target state %d)", (ULONG)TargetState);
-    if (ctx->ReleaseWatchdogTimer != NULL) {
-        WdfTimerStop(ctx->ReleaseWatchdogTimer, FALSE);
+    InterlockedExchange(&ctx->DeviceInD3, 1);
+
+    /* Flush any in-flight power/bring-up work before touching the chip. */
+    if (ctx->PowerWorkItem != NULL) {
+        WdfWorkItemFlush(ctx->PowerWorkItem);
     }
-    if (ctx->TouchPollTimer != NULL) {
-        WdfTimerStop(ctx->TouchPollTimer, FALSE);
+    if (ctx->BringUpWorkItem != NULL) {
+        WdfWorkItemFlush(ctx->BringUpWorkItem);
     }
-    if (ctx->State == FtStateReady) {
-        (VOID)FtChipSleep(ctx);   /* reg 0xA5 = 0x03, spec SS5.3 */
-        ctx->State = FtStateUninitialized;
-    }
+    FtSuspendTouch(ctx, "D0Exit");
     return STATUS_SUCCESS;
+}
+
+VOID
+FtEvtPowerWorkItem(_In_ WDFWORKITEM WorkItem)
+{
+    PDEVICE_CONTEXT ctx = DeviceGetContext(WdfWorkItemGetParentObject(WorkItem));
+
+    if (ctx->HardwareStopping || ctx->DeviceInD3) {
+        return;
+    }
+    if (ctx->DisplayOff) {
+        /* Wait for any in-progress bring-up to finish/abort, then sleep the chip. */
+        if (ctx->BringUpWorkItem != NULL) {
+            WdfWorkItemFlush(ctx->BringUpWorkItem);
+        }
+        if (ctx->HardwareStopping || ctx->DeviceInD3 || !ctx->DisplayOff) {
+            return;
+        }
+        FtSuspendTouch(ctx, "DisplayOff");
+    } else {
+        if (ctx->State != FtStateReady && ctx->BringUpWorkItem != NULL) {
+            FtLog(ctx, "power: DisplayOn -> waking FT3680");
+            WdfWorkItemEnqueue(ctx->BringUpWorkItem);
+        }
+    }
 }
 
 VOID
@@ -343,6 +463,21 @@ FtEvtBringUpWorkItem(_In_ WDFWORKITEM WorkItem)
 {
     PDEVICE_CONTEXT ctx = DeviceGetContext(WdfWorkItemGetParentObject(WorkItem));
     NTSTATUS status;
+    ULONGLONG t0;
+
+    if (ctx->HardwareStopping || ctx->DeviceInD3 || ctx->DisplayOff) {
+        return;
+    }
+
+    KeWaitForSingleObject(&ctx->PowerMutex, Executive, KernelMode, FALSE, NULL);
+    if (ctx->HardwareStopping || ctx->DeviceInD3 || ctx->DisplayOff) {
+        KeReleaseMutex(&ctx->PowerMutex, FALSE);
+        return;
+    }
+    if (ctx->State == FtStateReady && !ctx->ChipSleeping) {
+        KeReleaseMutex(&ctx->PowerMutex, FALSE);
+        return;
+    }
 
     /* The controller may refuse connection opens during PrepareHardware;
        retry here (D0, work-item context) before giving up. */
@@ -350,6 +485,10 @@ FtEvtBringUpWorkItem(_In_ WDFWORKITEM WorkItem)
         WDFDEVICE device = WdfWorkItemGetParentObject(WorkItem);
         ULONG attempt;
         for (attempt = 0; attempt < 10; attempt++) {
+            if (ctx->HardwareStopping || ctx->DeviceInD3 || ctx->DisplayOff) {
+                KeReleaseMutex(&ctx->PowerMutex, FALSE);
+                return;
+            }
             status = SpbOpenTarget(device, ctx, &ctx->SpbDescriptor);
             if (NT_SUCCESS(status)) {
                 FtLog(ctx, "SpbOpenTarget ok on D0 attempt %lu", attempt);
@@ -367,11 +506,12 @@ FtEvtBringUpWorkItem(_In_ WDFWORKITEM WorkItem)
     if (ctx->SpbTarget == NULL && !ctx->UseBb) {
         FtLog(ctx, "bring-up aborted: no bus (SPB closed, bit-bang unavailable)");
         ctx->State = FtStateError;
+        KeReleaseMutex(&ctx->PowerMutex, FALSE);
         return;
     }
 
+    t0 = KeQueryInterruptTime();
     if (!ctx->BroughtUpOnce) {
-        ULONGLONG t0 = KeQueryInterruptTime();
         if (!ctx->UseBb) {
             FtLog(ctx, "bring-up: attempting HARDWARE SPB (SP14 qcspi7325)...");
             status = FtChipBringUp(ctx);
@@ -379,7 +519,8 @@ FtEvtBringUpWorkItem(_In_ WDFWORKITEM WorkItem)
                 ULONGLONG ms = (KeQueryInterruptTime() - t0) / 10000ULL;
                 FtLog(ctx, "bring-up: HARDWARE SPB SUCCEEDED in %llu ms!", ms);
                 ctx->BroughtUpOnce = TRUE;
-            } else if (ctx->TlmmBase != NULL) {
+            } else if (!ctx->HardwareStopping && !ctx->DeviceInD3 && !ctx->DisplayOff &&
+                       ctx->TlmmBase != NULL) {
                 FtLog(ctx, "bring-up: HARDWARE SPB failed 0x%08X -> automatic bit-bang fallback",
                       status);
                 ctx->UseBb = TRUE;
@@ -397,19 +538,35 @@ FtEvtBringUpWorkItem(_In_ WDFWORKITEM WorkItem)
             }
         }
     } else {
-        /* Resume path for in-cell FT3680: no reset, just wait for the
-           firmware to report a valid chip ID (spec SS5.3, SS2.5). */
-        status = FtChipWaitValid(ctx);
-        if (!NT_SUCCESS(status)) {
-            status = FtChipBringUp(ctx);
+        /* Resume path after FtChipSleep (0xA5=0x03) or D3: FT3680 ignores SPI
+           while sleeping until GPIO105 reset is pulsed. FtChipBringUp pulses
+           reset, checks A3=0x56/D0=0x00 (fast ~210ms wake if PRAM survived),
+           and reloads 64 KB PRAM over 6 MHz SPB (~810ms) if reset cleared it. */
+        status = FtChipBringUp(ctx);
+        if (NT_SUCCESS(status)) {
+            ULONGLONG ms = (KeQueryInterruptTime() - t0) / 10000ULL;
+            FtLog(ctx, "resume: FT3680 awake in %llu ms (mode=%s)",
+                  ms, ctx->UseBb ? "BITBANG" : (ctx->SpbUseSequenceFallback ? "SPB-SEQ" : "SPB-FD"));
         }
     }
 
+    if (ctx->HardwareStopping || ctx->DeviceInD3 || ctx->DisplayOff) {
+        ctx->State = FtStateUninitialized;
+        KeReleaseMutex(&ctx->PowerMutex, FALSE);
+        return;
+    }
+
+    if (NT_SUCCESS(status)) {
+        ctx->ChipSleeping = FALSE;
+    }
     ctx->State = NT_SUCCESS(status) ? FtStateReady : FtStateError;
     ctx->ActiveMask = 0;   /* fresh contact tracking per power cycle */
     ctx->UpPendingMask = 0;
     ctx->UpPendingAged = 0;
     ctx->LastFrameValid = FALSE;   /* always report the first frame */
+    if (ctx->State == FtStateReady && ctx->TouchPollTimer != NULL) {
+        WdfTimerStart(ctx->TouchPollTimer, WDF_REL_TIMEOUT_IN_MS(50));
+    }
     FtLog(ctx, "bring-up done: status 0x%08X state %d mode=%s irq=%s bootid %02X %02X",
           status, ctx->State,
           ctx->UseBb ? "BITBANG" : (ctx->SpbUseSequenceFallback ? "SPB-SEQ" : "SPB-FD"),
@@ -426,6 +583,7 @@ FtEvtBringUpWorkItem(_In_ WDFWORKITEM WorkItem)
               READ_REGISTER_ULONG((volatile ULONG*)((PUCHAR)base + 55 * 0x1000)),
               READ_REGISTER_ULONG((volatile ULONG*)((PUCHAR)base + 81 * 0x1000)));
     }
+    KeReleaseMutex(&ctx->PowerMutex, FALSE);
 }
 
 VOID

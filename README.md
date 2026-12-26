@@ -11,10 +11,12 @@ Tap, release and long-press (press-and-hold) work. Verified on real hardware
 
 The FT3680 hangs off Qualcomm's **QUP1 SE5 hardware SPI controller** (`\_SB.SP14`,
 `qcspi7325.sys`, 6 MHz). Earlier bring-up builds bit-banged SPI over TLMM GPIO52–55
-and polled GPIO81 every 10 ms; as of **2026-12-27 (`v24.0.0.2`)** the driver uses
-**native hardware SPI (`IOCTL_SPB_FULL_DUPLEX`)** and **native hardware `GpioInt`
-interrupts (GPIO81 at `PASSIVE_LEVEL`)**, keeping bit-banging and 10 ms polling
-strictly as automatic fallbacks if SPB or `GpioInt` is unavailable.
+and polled GPIO81 every 10 ms; as of **2026-12-27 (`v24.0.0.4`)** the driver uses
+**native hardware SPI (`IOCTL_SPB_FULL_DUPLEX`)**, **native hardware `GpioInt`
+interrupts (GPIO81 at `PASSIVE_LEVEL`)**, a 50 ms one-shot release watchdog, and
+**display-state & D3/D0 sleep/wake (`GUID_CONSOLE_DISPLAY_STATE`, ~225 ms instant
+resume)**, keeping bit-banging and 10 ms polling strictly as automatic fallbacks
+if SPB or `GpioInt` is unavailable.
 Highlights:
 
 - **Native 6 MHz hardware SPI (`SPB-FD`)**: opens `\_SB.SP14` (`GENERIC_READ | GENERIC_WRITE`)
@@ -45,6 +47,14 @@ Highlights:
   only after 4 consecutive all-zero frames for the same contact ID.
 - **Automatic bit-bang fallback (`Gpio.c` / `PinPolicy.h`)**: retained solely as a
   safety net if hardware SPB bring-up fails on older DSDT/driver configurations.
+- **Display-off & D3/D0 sleep/wake (`v24.0.0.4`)**: registers
+  `PoRegisterPowerSettingCallback(GUID_CONSOLE_DISPLAY_STATE)` alongside
+  `EvtDeviceD0Exit`/`EvtDeviceD0Entry`. On screen-off or D3, active contacts are
+  cleanly released (`HidReleaseAllActive`), work items flush, and the controller
+  enters sleep (`0xA5 = 0x03`) so pocket touches cannot fire while the OLED is off.
+  On screen-on, a GPIO105 reset pulse + fast `A3=0x56 / D0=0x00` pre-check resumes
+  touch in **~225 ms** (skipping 64 KB PRAM reload when PRAM survives, or reloading
+  in ~810 ms over 6 MHz SPB if needed).
 - **Power is not the driver's job**: the touch rails (pm8350c ldo3 2.8 V /
   ldo8 1.8 V) are voted on by the UEFI before Windows starts.
 

@@ -101,8 +101,10 @@ typedef struct _DEVICE_CONTEXT {
     /* Work items */
     WDFWORKITEM BringUpWorkItem;
     WDFWORKITEM TouchWorkItem;
+    WDFWORKITEM PowerWorkItem;      /* display-state sleep/wake work item */
     WDFTIMER    TouchPollTimer;     /* GPIO81 poll fallback if GpioInt fails */
     WDFTIMER    ReleaseWatchdogTimer; /* One-shot 50ms guard while ActiveMask!=0 */
+    PVOID       DisplayPowerHandle; /* PoRegisterPowerSettingCallback handle */
     volatile LONG WatchdogTriggered;
     ULONG       WatchdogReleases;
     ULONG       PollTicks;          /* diagnostic cadence counter */
@@ -110,6 +112,9 @@ typedef struct _DEVICE_CONTEXT {
     volatile LONG TouchReadInFlight;
     volatile LONG TouchReadAgain;
     volatile LONG HardwareStopping;
+    volatile LONG DeviceInD3;       /* 1 between D0Exit and D0Entry */
+    volatile LONG DisplayOff;       /* 1 when GUID_CONSOLE_DISPLAY_STATE == 0 */
+    BOOLEAN     ChipSleeping;       /* TRUE after FtChipSleep sent */
     ULONG BbPins[4];            /* role -> TLMM pin (scan-mutable) */
     BOOLEAN BbPinsConfigured;   /* ReleaseHardware racing guard */
 
@@ -121,6 +126,7 @@ typedef struct _DEVICE_CONTEXT {
     /* Logging */
     KMUTEX LogMutex;
     KMUTEX BusMutex;
+    KMUTEX PowerMutex;
     ULONG  FrameLogCount;
 
     /* Auto pin-restore: rate-limit window + counters (Gpio.c) */
@@ -185,6 +191,7 @@ EVT_WDF_DEVICE_QUERY_STOP FtEvtQueryStop;
 EVT_WDF_INTERRUPT_ISR FtEvtInterruptIsr;
 EVT_WDF_WORKITEM FtEvtBringUpWorkItem;
 EVT_WDF_WORKITEM FtEvtTouchWorkItem;
+EVT_WDF_WORKITEM FtEvtPowerWorkItem;
 EVT_WDF_TIMER FtEvtTouchPollTimer;
 EVT_WDF_TIMER FtEvtReleaseWatchdogTimer;
 

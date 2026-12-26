@@ -155,8 +155,9 @@ FtChipBringUp(_In_ PDEVICE_CONTEXT Ctx)
     for (attempt = 0; attempt < 6; attempt++) {
         UCHAR id[2] = { 0, 0 };
 
-        if (Ctx->HardwareStopping) {
-            FtLog(Ctx, "bring-up aborted: hardware stopping");
+        if (Ctx->HardwareStopping || Ctx->DeviceInD3 || Ctx->DisplayOff) {
+            FtLog(Ctx, "bring-up aborted: stopping=%ld d3=%ld dispOff=%ld",
+                  Ctx->HardwareStopping, Ctx->DeviceInD3, Ctx->DisplayOff);
             return STATUS_DEVICE_NOT_READY;
         }
         if (fwFailed) {
@@ -169,8 +170,8 @@ FtChipBringUp(_In_ PDEVICE_CONTEXT Ctx)
             FtLog(Ctx, "bring-up: waiting 4 s before retry %d", attempt);
             FtDelayMs(4000);
             fwFailed = FALSE;
-            if (Ctx->HardwareStopping) {
-                FtLog(Ctx, "bring-up aborted: hardware stopping");
+            if (Ctx->HardwareStopping || Ctx->DeviceInD3 || Ctx->DisplayOff) {
+                FtLog(Ctx, "bring-up aborted during retry wait");
                 return STATUS_DEVICE_NOT_READY;
             }
         }
