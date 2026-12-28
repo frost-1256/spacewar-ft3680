@@ -8,7 +8,7 @@ Signature           = "$Windows NT$"
 Class               = HIDClass
 ClassGuid           = {745A17A0-74D3-11D0-B6FE-00A0C90F57DA}
 Provider            = %Provider_Name%
-DriverVer           = 12/26/2026,24.0.0.4
+DriverVer           = 12/28/2026,24.0.0.6
 CatalogFile         = FT3680Touch.cat
 PnpLockdown         = 1
 

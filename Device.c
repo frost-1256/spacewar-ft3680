@@ -45,11 +45,14 @@ FtDisplayPowerCallback(
     return STATUS_SUCCESS;
 }
 
-/* Quiesce touch work + release any held contacts + put FT3680 into sleep mode (0xA5=0x03).
-   Caller MUST NOT hold PowerMutex; must run at PASSIVE_LEVEL. */
+/* Quiesce touch work + release any held contacts + either enter DT2W gesture
+   mode (DisplayOff with DT2W enabled and GpioInt connected) or put FT3680 into
+   deep sleep mode (0xA5=0x03). Caller MUST NOT hold PowerMutex; PASSIVE_LEVEL. */
 static VOID
-FtSuspendTouch(_In_ PDEVICE_CONTEXT Ctx, _In_ PCSTR Reason)
+FtSuspendTouch(_In_ PDEVICE_CONTEXT Ctx, _In_ PCSTR Reason, _In_ BOOLEAN AllowGesture)
 {
+    FT_SUSPEND_DECISION decision;
+
     /* Stop new ISR / watchdog work item enqueues first. */
     Ctx->State = FtStateUninitialized;
     if (Ctx->ReleaseWatchdogTimer != NULL) {
@@ -74,12 +77,52 @@ FtSuspendTouch(_In_ PDEVICE_CONTEXT Ctx, _In_ PCSTR Reason)
     Ctx->UpPendingAged = 0;
     Ctx->LastFrameValid = FALSE;
 
-    if (!Ctx->ChipSleeping && (Ctx->SpbTarget != NULL || Ctx->UseBb)) {
-        NTSTATUS st = FtChipSleep(Ctx);
-        Ctx->ChipSleeping = TRUE;
-        FtLog(Ctx, "suspend(%s): FtChipSleep -> 0x%08X", Reason, st);
+    decision = FtDt2wDecideSuspend(
+        (ULONG)InterlockedCompareExchange(&Ctx->DoubleTapToWake, 0, 0),
+        AllowGesture ? 1 : 0,
+        (Ctx->Interrupt != NULL) ? 1 : 0);
+
+    if (decision == FT_SUSPEND_GESTURE && (Ctx->SpbTarget != NULL || Ctx->UseBb)) {
+        if (InterlockedCompareExchange(&Ctx->GestureMode, 0, 0) != 0) {
+            FtLog(Ctx, "suspend(%s): already in gesture mode", Reason);
+        } else {
+            NTSTATUS st = FtChipEnterGesture(Ctx);
+            if (NT_SUCCESS(st)) {
+                Ctx->LastSingleTapMs = 0ULL;
+                InterlockedExchange(&Ctx->GestureMode, 1);
+                Ctx->ChipSleeping = FALSE;
+                FtLog(Ctx, "dt2w: entered gesture mode (%s, pocketGuard=%ld pocketNear=%ld)",
+                      Reason,
+                      InterlockedCompareExchange(&Ctx->ProximityPocketGuard, 0, 0),
+                      InterlockedCompareExchange(&Ctx->PocketNear, 0, 0));
+            } else {
+                InterlockedExchange(&Ctx->GestureMode, 0);
+                FtLog(Ctx, "dt2w: gesture entry failed 0x%08X -> falling back to deep sleep", st);
+                st = FtChipSleep(Ctx);
+                Ctx->ChipSleeping = TRUE;
+                FtLog(Ctx, "suspend(%s): FtChipSleep fallback -> 0x%08X", Reason, st);
+            }
+        }
     } else {
-        FtLog(Ctx, "suspend(%s): already sleeping=%d", Reason, Ctx->ChipSleeping);
+        if (AllowGesture && InterlockedCompareExchange(&Ctx->DoubleTapToWake, 0, 0) != 0 &&
+            Ctx->Interrupt == NULL) {
+            FtLog(Ctx, "dt2w: no GpioInt resource -> falling back to deep sleep");
+        }
+        if (InterlockedCompareExchange(&Ctx->GestureMode, 0, 0) != 0 &&
+            (Ctx->SpbTarget != NULL || Ctx->UseBb)) {
+            NTSTATUS gst = FtChipExitGesture(Ctx);
+            InterlockedExchange(&Ctx->GestureMode, 0);
+            FtLog(Ctx, "dt2w: exit gesture before sleep (%s) -> 0x%08X", Reason, gst);
+        } else {
+            InterlockedExchange(&Ctx->GestureMode, 0);
+        }
+        if (!Ctx->ChipSleeping && (Ctx->SpbTarget != NULL || Ctx->UseBb)) {
+            NTSTATUS st = FtChipSleep(Ctx);
+            Ctx->ChipSleeping = TRUE;
+            FtLog(Ctx, "suspend(%s): FtChipSleep -> 0x%08X", Reason, st);
+        } else {
+            FtLog(Ctx, "suspend(%s): already sleeping=%d", Reason, Ctx->ChipSleeping);
+        }
     }
 
     KeReleaseMutex(&Ctx->PowerMutex, FALSE);
@@ -226,6 +269,7 @@ FtEvtPrepareHardware(_In_ WDFDEVICE Device,
     InterlockedExchange(&ctx->HardwareStopping, 0);
     InterlockedExchange(&ctx->DeviceInD3, 1);   /* not in D0 until FtEvtD0Entry runs */
     InterlockedExchange(&ctx->DisplayOff, 0);
+    InterlockedExchange(&ctx->GestureMode, 0);
     ctx->ChipSleeping = FALSE;
 
     status = PoRegisterPowerSettingCallback(
@@ -271,6 +315,7 @@ FtEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslate
         WdfWorkItemFlush(ctx->TouchWorkItem);
     }
     FtLog(ctx, "ReleaseHardware: teardown proceeds");
+    InterlockedExchange(&ctx->GestureMode, 0);
 
     if (ctx->SpbTarget != NULL) {
         WdfIoTargetClose(ctx->SpbTarget);
@@ -337,7 +382,7 @@ FtEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
     if (ctx->BringUpWorkItem != NULL) {
         WdfWorkItemFlush(ctx->BringUpWorkItem);
     }
-    FtSuspendTouch(ctx, "D0Exit");
+    FtSuspendTouch(ctx, "D0Exit", FALSE);
     return STATUS_SUCCESS;
 }
 
@@ -350,16 +395,56 @@ FtEvtPowerWorkItem(_In_ WDFWORKITEM WorkItem)
         return;
     }
     if (ctx->DisplayOff) {
-        /* Wait for any in-progress bring-up to finish/abort, then sleep the chip. */
+        /* Wait for any in-progress bring-up to finish/abort, then enter gesture or sleep. */
         if (ctx->BringUpWorkItem != NULL) {
             WdfWorkItemFlush(ctx->BringUpWorkItem);
         }
         if (ctx->HardwareStopping || ctx->DeviceInD3 || !ctx->DisplayOff) {
             return;
         }
-        FtSuspendTouch(ctx, "DisplayOff");
+        FtSuspendTouch(ctx, "DisplayOff", TRUE);
     } else {
-        if (ctx->State != FtStateReady && ctx->BringUpWorkItem != NULL) {
+        if (InterlockedCompareExchange(&ctx->GestureMode, 0, 0) != 0) {
+            NTSTATUS st;
+            UCHAR a3 = 0;
+            BOOLEAN resumeOk = FALSE;
+
+            if (ctx->TouchWorkItem != NULL) {
+                WdfWorkItemFlush(ctx->TouchWorkItem);
+            }
+            KeWaitForSingleObject(&ctx->PowerMutex, Executive, KernelMode, FALSE, NULL);
+            if (!ctx->HardwareStopping && !ctx->DeviceInD3 && !ctx->DisplayOff &&
+                InterlockedCompareExchange(&ctx->GestureMode, 0, 0) != 0) {
+                st = FtChipExitGesture(ctx);
+                ctx->LastSingleTapMs = 0ULL;
+                InterlockedExchange(&ctx->GestureMode, 0);
+                if (NT_SUCCESS(st)) {
+                    st = FtBusRead(ctx, FT_REG_CHIP_ID, &a3, 1);
+                    if (NT_SUCCESS(st) && a3 == FT_ID_ROM_H) {
+                        UCHAR workMode[2] = { 0x00, 0x00 };
+                        (VOID)FtBusWrite(ctx, workMode, sizeof(workMode));
+                        ctx->ChipSleeping = FALSE;
+                        ctx->ActiveMask = 0;
+                        ctx->UpPendingMask = 0;
+                        ctx->UpPendingAged = 0;
+                        ctx->LastFrameValid = FALSE;
+                        ctx->State = FtStateReady;
+                        resumeOk = TRUE;
+                        FtLog(ctx, "dt2w: exited gesture mode cleanly (A3=%02X)", a3);
+                    } else {
+                        FtLog(ctx, "dt2w: gesture exit A3=%02X st=0x%08X -> full re-bringup", a3, st);
+                    }
+                } else {
+                    FtLog(ctx, "dt2w: gesture exit failed 0x%08X -> full re-bringup", st);
+                }
+            }
+            KeReleaseMutex(&ctx->PowerMutex, FALSE);
+
+            if (!resumeOk && !ctx->HardwareStopping && !ctx->DeviceInD3 && !ctx->DisplayOff &&
+                ctx->State != FtStateReady && ctx->BringUpWorkItem != NULL) {
+                WdfWorkItemEnqueue(ctx->BringUpWorkItem);
+            }
+        } else if (ctx->State != FtStateReady && ctx->BringUpWorkItem != NULL) {
             FtLog(ctx, "power: DisplayOn -> waking FT3680");
             WdfWorkItemEnqueue(ctx->BringUpWorkItem);
         }
@@ -399,7 +484,9 @@ FtEvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
     if (ctx->IrqCount == 1) {
         FtLog(ctx, "irq: FIRST hardware GpioInt (GPIO81) received!");
     }
-    if (ctx->HardwareStopping || ctx->State != FtStateReady) {
+    if (ctx->HardwareStopping ||
+        (ctx->State != FtStateReady &&
+         InterlockedCompareExchange(&ctx->GestureMode, 0, 0) == 0)) {
         return TRUE;   /* claim it; nothing to read yet */
     }
     if (InterlockedCompareExchange(&ctx->TouchReadInFlight, 1, 0) == 0) {
@@ -591,6 +678,53 @@ FtEvtTouchWorkItem(_In_ WDFWORKITEM WorkItem)
 {
     PDEVICE_CONTEXT ctx = DeviceGetContext(WdfWorkItemGetParentObject(WorkItem));
     ULONG drain = 0;
+
+    /* DT2W gesture mode: pure interrupt-driven read of 0xD0 / 0xD3 at PASSIVE_LEVEL. */
+    if (InterlockedCompareExchange(&ctx->GestureMode, 0, 0) != 0) {
+        UCHAR gestureId = 0;
+        UCHAR pointNum = 0;
+        NTSTATUS gst;
+        FT_GESTURE_ACTION action;
+
+        InterlockedExchange(&ctx->TouchReadAgain, 0);
+        gst = FtReadGestureId(ctx, &gestureId, &pointNum);
+        if (NT_SUCCESS(gst)) {
+            ULONGLONG nowMs = (KeQueryInterruptTime() / 10000ULL) + 1ULL;
+            ULONGLONG prevMs = ctx->LastSingleTapMs;
+            InterlockedExchange(&ctx->LastGestureId, (LONG)gestureId);
+            action = FtDt2wEvaluateGestureWithTime(
+                gestureId,
+                nowMs,
+                &ctx->LastSingleTapMs,
+                (ULONG)InterlockedCompareExchange(&ctx->ProximityPocketGuard, 0, 0),
+                (ULONG)InterlockedCompareExchange(&ctx->PocketNear, 0, 0));
+            FtLog(ctx, "dt2w: gesture irq id=0x%02X pts=%u dt=%llu action=%d pocketNear=%ld",
+                  gestureId, pointNum,
+                  (prevMs != 0ULL && nowMs >= prevMs) ? (nowMs - prevMs) : 0ULL,
+                  (int)action,
+                  InterlockedCompareExchange(&ctx->PocketNear, 0, 0));
+
+            if (action == FT_GESTURE_ACTION_BLOCKED_POCKET) {
+                LONG blocked = InterlockedIncrement(&ctx->PocketBlockedCount);
+                UCHAR rearm[2] = { FT_DT2W_REG_GESTURE_EN, 0x01 };
+                FtLog(ctx, "dt2w: blocked by proximity (count=%ld)", blocked);
+                (VOID)FtBusWrite(ctx, rearm, sizeof(rearm));
+            } else if (action == FT_GESTURE_ACTION_WAKE) {
+                LONG wakes = InterlockedIncrement(&ctx->WakeCount);
+                UCHAR rearm[2] = { FT_DT2W_REG_GESTURE_EN, 0x01 };
+                FtLog(ctx, "dt2w: waking display (count=%ld)", wakes);
+                PoSetSystemState(ES_DISPLAY_REQUIRED | ES_USER_PRESENT);
+                (VOID)FtBusWrite(ctx, rearm, sizeof(rearm));
+            } else {
+                UCHAR rearm[2] = { FT_DT2W_REG_GESTURE_EN, 0x01 };
+                (VOID)FtBusWrite(ctx, rearm, sizeof(rearm));
+            }
+        } else {
+            FtLog(ctx, "dt2w: gesture read skipped st=0x%08X", gst);
+        }
+        InterlockedExchange(&ctx->TouchReadInFlight, 0);
+        return;
+    }
 
     for (;;) {
         FT_TOUCH_POINT points[FT_MAX_POINTS];

@@ -15,6 +15,8 @@
 #include <spb.h>
 #include <gpio.h>
 #include <hidport.h>
+#include "ft3680_ioctl.h"
+#include "Dt2wPolicy.h"
 
 #define FT_POOL_TAG '0T3F'
 
@@ -115,6 +117,14 @@ typedef struct _DEVICE_CONTEXT {
     volatile LONG DeviceInD3;       /* 1 between D0Exit and D0Entry */
     volatile LONG DisplayOff;       /* 1 when GUID_CONSOLE_DISPLAY_STATE == 0 */
     BOOLEAN     ChipSleeping;       /* TRUE after FtChipSleep sent */
+    volatile LONG GestureMode;      /* 1 when FT3680 is in DT2W gesture mode (0xD0=0x01) */
+    volatile LONG DoubleTapToWake;  /* 0/1, default 0 */
+    volatile LONG ProximityPocketGuard; /* 0/1, default 1 */
+    volatile LONG PocketNear;       /* 0/1, set via IOCTL_FT3680_SET_PROXIMITY */
+    volatile LONG WakeCount;
+    volatile LONG PocketBlockedCount;
+    volatile LONG LastGestureId;
+    ULONGLONG   LastSingleTapMs;    /* 0x25 single-tap pairing timestamp (ms) */
     ULONG BbPins[4];            /* role -> TLMM pin (scan-mutable) */
     BOOLEAN BbPinsConfigured;   /* ReleaseHardware racing guard */
 
@@ -219,6 +229,9 @@ NTSTATUS FtChipBringUp(_In_ PDEVICE_CONTEXT Ctx);
 NTSTATUS FtChipWaitValid(_In_ PDEVICE_CONTEXT Ctx);
 NTSTATUS FtReadTouchFrame(_In_ PDEVICE_CONTEXT Ctx, _Out_ FT_TOUCH_POINT* Points, _Out_ ULONG* PointCount, _Out_ UCHAR* FingerNum);
 NTSTATUS FtChipSleep(_In_ PDEVICE_CONTEXT Ctx);
+NTSTATUS FtChipEnterGesture(_In_ PDEVICE_CONTEXT Ctx);
+NTSTATUS FtChipExitGesture(_In_ PDEVICE_CONTEXT Ctx);
+NTSTATUS FtReadGestureId(_In_ PDEVICE_CONTEXT Ctx, _Out_ UCHAR* GestureId, _Out_ UCHAR* PointNum);
 VOID FtDelayMs(_In_ ULONG Ms);
 
 /* Hid.c */

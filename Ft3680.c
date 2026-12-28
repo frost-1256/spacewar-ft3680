@@ -389,3 +389,97 @@ FtChipSleep(_In_ PDEVICE_CONTEXT Ctx)
     UCHAR cmd[2] = { FT_REG_POWER_MODE, FT_POWER_MODE_SLEEP };
     return FtBusWrite(Ctx, cmd, sizeof(cmd));
 }
+
+/* Enter FT3680 gesture standby mode (focaltech_gesture.c:484-496):
+   write mask regs 0xD1,0xD2,0xD5,0xD6,0xD7,0xD8 = 0xFF, then 0xD0 = 0x01,
+   wait 1 ms, read back 0xD0 up to 5 retries. Does NOT write FOD reg 0xCF. */
+NTSTATUS
+FtChipEnterGesture(_In_ PDEVICE_CONTEXT Ctx)
+{
+    int attempt;
+    NTSTATUS lastStatus = STATUS_UNSUCCESSFUL;
+
+    for (attempt = 0; attempt < FT_DT2W_ENTRY_RETRIES; attempt++) {
+        ULONG r;
+        UCHAR state = 0xFF;
+
+        for (r = 0; r < FT_DT2W_MASK_REG_COUNT; r++) {
+            UCHAR maskCmd[2] = { FtDt2wMaskReg(r), 0xFF };
+            lastStatus = FtBusWrite(Ctx, maskCmd, sizeof(maskCmd));
+            if (!NT_SUCCESS(lastStatus)) {
+                break;
+            }
+        }
+        if (NT_SUCCESS(lastStatus)) {
+            UCHAR enCmd[2] = { FT_DT2W_REG_GESTURE_EN, 0x01 };
+            lastStatus = FtBusWrite(Ctx, enCmd, sizeof(enCmd));
+        }
+        FtDelayMs(1);
+        if (NT_SUCCESS(lastStatus)) {
+            lastStatus = FtBusRead(Ctx, FT_DT2W_REG_GESTURE_EN, &state, 1);
+            if (NT_SUCCESS(lastStatus) && state == 0x01) {
+                return STATUS_SUCCESS;
+            }
+            lastStatus = NT_SUCCESS(lastStatus) ? STATUS_DEVICE_NOT_READY : lastStatus;
+        }
+        FtLog(Ctx, "dt2w: enter attempt %d failed st=0x%08X d0=0x%02X",
+              attempt, lastStatus, state);
+    }
+    return lastStatus;
+}
+
+/* Exit FT3680 gesture standby mode (focaltech_gesture.c:515-521):
+   write 0xD0 = 0x00, wait 1 ms, read back 0xD0 up to 5 retries. */
+NTSTATUS
+FtChipExitGesture(_In_ PDEVICE_CONTEXT Ctx)
+{
+    int attempt;
+    NTSTATUS lastStatus = STATUS_UNSUCCESSFUL;
+
+    for (attempt = 0; attempt < FT_DT2W_ENTRY_RETRIES; attempt++) {
+        UCHAR disCmd[2] = { FT_DT2W_REG_GESTURE_EN, 0x00 };
+        UCHAR state = 0xFF;
+
+        lastStatus = FtBusWrite(Ctx, disCmd, sizeof(disCmd));
+        FtDelayMs(1);
+        if (NT_SUCCESS(lastStatus)) {
+            lastStatus = FtBusRead(Ctx, FT_DT2W_REG_GESTURE_EN, &state, 1);
+            if (NT_SUCCESS(lastStatus) && state == 0x00) {
+                return STATUS_SUCCESS;
+            }
+            lastStatus = NT_SUCCESS(lastStatus) ? STATUS_DEVICE_NOT_READY : lastStatus;
+        }
+        FtLog(Ctx, "dt2w: exit attempt %d failed st=0x%08X d0=0x%02X",
+              attempt, lastStatus, state);
+    }
+    return lastStatus;
+}
+
+/* Read gesture output buffer from reg 0xD3 (GESTURE_BM_REG, 26 bytes). */
+NTSTATUS
+FtReadGestureId(_In_ PDEVICE_CONTEXT Ctx, _Out_ UCHAR* GestureId, _Out_ UCHAR* PointNum)
+{
+    UCHAR gbuf[FT_DT2W_GESTURE_READ_LEN];
+    UCHAR d0 = 0xFF;
+    NTSTATUS status;
+
+    *GestureId = 0;
+    *PointNum = 0;
+
+    status = FtBusRead(Ctx, FT_DT2W_REG_GESTURE_EN, &d0, 1);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (d0 != 0x01) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    RtlZeroMemory(gbuf, sizeof(gbuf));
+    status = FtBusRead(Ctx, FT_DT2W_REG_GESTURE_OUT, gbuf, sizeof(gbuf));
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    *GestureId = FtDt2wParseGestureId(gbuf, sizeof(gbuf));
+    *PointNum = gbuf[1];
+    return STATUS_SUCCESS;
+}
