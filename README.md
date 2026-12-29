@@ -4,8 +4,8 @@ A Windows KMDF touchscreen driver for the **FocalTech FT3680** controller in the
 **Nothing Phone (1)** (codename `spacewar`, SM7325), for Windows 11 ARM64 running
 via the [Mu-Silicium](https://github.com/frost-1256/Mu-Silicium) UEFI port.
 
-Tap, release and long-press (press-and-hold) work. Verified on real hardware
-2026-10-28.
+Tap, release, long-press (press-and-hold), and 10-point multi-touch work.
+Verified on real hardware (10-point HID descriptor fixed in `v24.0.0.8`).
 
 ## Why this driver looks the way it does
 
@@ -39,9 +39,13 @@ Highlights:
 - **HID over `mshidkmdf`** (UpperFilters). Implements the IOCTL_HID_* surface
   including `IOCTL_HID_GET_STRING` — without it, hidclass silently refuses to
   adopt the device. The report descriptor is the Microsoft minimal 10-finger
-  form (contact ID / tip / in-range / X / Y, 62-byte reports).
+  form (contact ID / tip / in-range / X / Y, 62-byte reports, with every Finger
+  logical collection explicitly resetting `Usage Page (Digitizer)` and
+  `Physical Min/Max = 0` via [HidDescriptor.h](HidDescriptor.h) as of `v24.0.0.8`).
   *Do not add Tip Pressure*: a descriptor carrying it crashed the Windows
-  shell (combase.dll fail-fast, E_INVALIDARG) on this stack.
+  shell (combase.dll fail-fast, E_INVALIDARG) on this stack. *Do not add Scan
+  Time*: omitting it lets `win32k` use wall-clock QPC timestamps cleanly without
+  16-bit wrap / duplicate-IRQ gesture distortion.
 - **Ghost-contact filter**: with the ADSP subsystem running, the panel emits
   stuck records with raw pressure = 0 and raw area = 0; a record is dropped
   only after 4 consecutive all-zero frames for the same contact ID.

@@ -338,6 +338,9 @@ FtReadTouchFrame(_In_ PDEVICE_CONTEXT Ctx, _Out_ FT_TOUCH_POINT* Points,
             break;
         }
         flag = (UCHAR)(buf[off + 0] >> 6);
+        if (flag == 3) {
+            continue;   /* TOUCH_EVENT_NO_EVENT */
+        }
         if ((flag == 0 || flag == 2) && fingers == 0) {
             return STATUS_DEVICE_NOT_READY;   /* abnormal frame (SS3.3) */
         }
@@ -363,7 +366,7 @@ FtReadTouchFrame(_In_ PDEVICE_CONTEXT Ctx, _Out_ FT_TOUCH_POINT* Points,
                 }
                 continue;
             }
-        } else if (buf[off + 4] != 0 || buf[off + 5] != 0) {
+        } else if (flag == 1 || buf[off + 4] != 0 || buf[off + 5] != 0) {
             Ctx->ZeroStreak[id] = 0;
         }
         Points[count].Id = id;

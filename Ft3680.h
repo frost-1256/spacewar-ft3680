@@ -17,6 +17,7 @@
 #include <hidport.h>
 #include "ft3680_ioctl.h"
 #include "Dt2wPolicy.h"
+#include "HidDescriptor.h"
 
 #define FT_POOL_TAG '0T3F'
 
@@ -44,10 +45,8 @@
 #define FT_ID_PB_H  0x56
 #define FT_ID_PB_L  0xE2
 
-/* HID report layout: ReportId(1) + ContactCount(1) + 10 * 7-byte records. */
-#define FT_HID_REPORT_ID      1
-#define FT_HID_CONTACT_LEN    6
-#define FT_HID_REPORT_LEN     (1 + 1 + FT_MAX_POINTS * FT_HID_CONTACT_LEN)
+/* HID report layout: ReportId(1) + ContactCount(1) + 10 * 6-byte records = 62 bytes.
+   Defined in HidDescriptor.h (shared with host unit tests). */
 
 typedef struct _FT_TOUCH_POINT {
     UCHAR Id;

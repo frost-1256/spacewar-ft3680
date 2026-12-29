@@ -61,8 +61,8 @@
       <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
     </DriverSign>
     <Inf>
-      <DateStamp>12/28/2026</DateStamp>
-      <TimeStamp>24.0.0.6</TimeStamp>
+      <DateStamp>12/29/2026</DateStamp>
+      <TimeStamp>24.0.0.8</TimeStamp>
     </Inf>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">
@@ -74,8 +74,8 @@
       <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
     </DriverSign>
     <Inf>
-      <DateStamp>12/28/2026</DateStamp>
-      <TimeStamp>24.0.0.6</TimeStamp>
+      <DateStamp>12/29/2026</DateStamp>
+      <TimeStamp>24.0.0.8</TimeStamp>
     </Inf>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -83,6 +83,7 @@
     <ClInclude Include="PinPolicy.h" />
     <ClInclude Include="ft3680_ioctl.h" />
     <ClInclude Include="Dt2wPolicy.h" />
+    <ClInclude Include="HidDescriptor.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Driver.c" />

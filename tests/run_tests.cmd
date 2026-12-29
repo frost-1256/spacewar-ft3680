@@ -15,4 +15,7 @@ python "%ROOT%\..\spacewar-sensors\tests\check_no_fp.py" "%OUT%\ft3680.asm" || e
 echo === DT2W_TEST ===
 cl /nologo /W4 /WX /O2 /Fo"%OUT%\dt2w_test.obj" /Fe:"%OUT%\dt2w_test.exe" "%ROOT%\tests\dt2w_test.c" || exit /b 1
 "%OUT%\dt2w_test.exe" || exit /b 1
+echo === HID_MT_TEST ===
+cl /nologo /W4 /WX /O2 /Fo"%OUT%\hid_mt_test.obj" /Fe:"%OUT%\hid_mt_test.exe" "%ROOT%\tests\hid_mt_test.c" || exit /b 1
+"%OUT%\hid_mt_test.exe" || exit /b 1
 exit /b 0
