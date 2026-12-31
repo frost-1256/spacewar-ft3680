@@ -15,6 +15,30 @@ FtDelayMs(_In_ ULONG Ms)
 }
 
 VOID
+FtEnsureLogDir(VOID)
+{
+    UNICODE_STRING dirPath;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE dirHandle = NULL;
+    IO_STATUS_BLOCK iosb;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    RtlInitUnicodeString(&dirPath, FT_LOG_DIR_PATH);
+    InitializeObjectAttributes(&oa, &dirPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    if (NT_SUCCESS(ZwCreateFile(&dirHandle, FILE_LIST_DIRECTORY | SYNCHRONIZE, &oa, &iosb,
+                                NULL, FILE_ATTRIBUTE_DIRECTORY,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                FILE_OPEN_IF,
+                                FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                                NULL, 0))) {
+        ZwClose(dirHandle);
+    }
+}
+
+VOID
 FtLog(_In_ PDEVICE_CONTEXT Ctx, _In_ PCSTR Format, ...)
 {
     CHAR line[512];
@@ -40,14 +64,23 @@ FtLog(_In_ PDEVICE_CONTEXT Ctx, _In_ PCSTR Format, ...)
         HANDLE handle = NULL;
         IO_STATUS_BLOCK iosb;
         LARGE_INTEGER offset;
+        NTSTATUS openStatus;
 
-        RtlInitUnicodeString(&path, L"\\DosDevices\\C:\\ft3680.log");
+        RtlInitUnicodeString(&path, FT_LOG_FILE_PATH);
         InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
                                    NULL, NULL);
-        if (NT_SUCCESS(ZwCreateFile(&handle, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb,
-                                    NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
-                                    FILE_OPEN_IF, FILE_SYNCHRONOUS_IO_NONALERT,
-                                    NULL, 0))) {
+        openStatus = ZwCreateFile(&handle, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb,
+                                  NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+                                  FILE_OPEN_IF, FILE_SYNCHRONOUS_IO_NONALERT,
+                                  NULL, 0);
+        if (openStatus == STATUS_OBJECT_PATH_NOT_FOUND) {
+            FtEnsureLogDir();
+            openStatus = ZwCreateFile(&handle, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb,
+                                      NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+                                      FILE_OPEN_IF, FILE_SYNCHRONOUS_IO_NONALERT,
+                                      NULL, 0);
+        }
+        if (NT_SUCCESS(openStatus)) {
             offset.QuadPart = FILE_WRITE_TO_END_OF_FILE;
             ZwWriteFile(handle, NULL, NULL, NULL, &iosb, line,
                         (ULONG)strnlen(line, sizeof(line)), &offset, NULL);

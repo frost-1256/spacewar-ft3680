@@ -32,7 +32,9 @@ Highlights:
 - **Framed SPI V2 protocol** with CRC-16/Kermit, as documented from the
   LineageOS `focaltech_touch` driver (see References).
 - **Fast host firmware download on cold boot**: the FT3680 boots into ROM and its
-  application firmware is volatile, so the driver loads `C:\ft3680_fw.bin`
+  application firmware is volatile, so the driver loads
+  `C:\Windows\System32\drivers\Firmware\FT3680\ft3680_fw.bin` (falling back to
+  legacy `C:\ft3680_fw.bin`)
   into PRAM at D0 entry in 4 KiB packets (ECC-verified), then starts the app firmware.
   On warm restarts where app firmware is already running (`A3=0x56, D0=0x00`), the
   PRAM download is skipped cleanly.
@@ -67,7 +69,8 @@ Highlights:
 - Windows 11 ARM64 (23H2) on spacewar with the `ACPI\FTSX3680` device present
   (the spacewar DSDT in [Silicium-ACPI](https://github.com/frost-1256/Silicium-ACPI)
   provides it), **testsigning enabled**.
-- `C:\ft3680_fw.bin` — the FT3680 panel firmware (V27). **Not included in this
+- `C:\Windows\System32\drivers\Firmware\FT3680\ft3680_fw.bin` (legacy fallback:
+  `C:\ft3680_fw.bin`) — the FT3680 panel firmware (V27). **Not included in this
   repo** (it is FocalTech firmware, distributed with the device); extract it
   from a LineageOS build for spacewar, where it is embedded in the
   `focaltech_touch` kernel driver (`fts_fw_recovery`).
@@ -99,7 +102,7 @@ FT3680Touch.inf /install` or stage it offline with DISM.
 | `Ft3680.h` | Shared types and prototypes |
 | `FT3680Touch.inf` | Installs for `ACPI\FTSX3680`, UpperFilters = mshidkmdf |
 
-The driver writes a diagnostic log to `C:\ft3680.log`.
+The driver writes a diagnostic log to `C:\ProgramData\FT3680\ft3680.log`.
 
 ## References
 

@@ -274,37 +274,32 @@ FtEvtDeviceCleanup(_In_ WDFOBJECT Object)
 }
 
 /* Load marker: proves the .sys image was loaded and DriverEntry ran,
-   independent of any device-context machinery. Tries two paths. */
+   independent of any device-context machinery. Never writes to C:\ root. */
 static VOID
 FtWriteLoadMarker(VOID)
 {
-    static const PCWSTR paths[2] = { L"\\DosDevices\\C:\\ft3680.log",
-                                     L"\\SystemRoot\\ft3680-driver-loaded.txt" };
-    ULONG i;
+    UNICODE_STRING path;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE handle = NULL;
+    IO_STATUS_BLOCK iosb;
+    LARGE_INTEGER offset;
+    static const CHAR text[] = "FT3680: DriverEntry\r\n";
 
-    for (i = 0; i < 2; i++) {
-        UNICODE_STRING path;
-        OBJECT_ATTRIBUTES oa;
-        HANDLE handle = NULL;
-        IO_STATUS_BLOCK iosb;
-        LARGE_INTEGER offset;
-        static const CHAR text[] = "FT3680: DriverEntry\r\n";
-
-        RtlInitUnicodeString(&path, paths[i]);
-        InitializeObjectAttributes(&oa, &path,
-                                   OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
-                                   NULL, NULL);
-        if (NT_SUCCESS(ZwCreateFile(&handle,
-                                    FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb,
-                                    NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
-                                    FILE_OPEN_IF, FILE_SYNCHRONOUS_IO_NONALERT,
-                                    NULL, 0))) {
-            offset.QuadPart = FILE_WRITE_TO_END_OF_FILE;
-            ZwWriteFile(handle, NULL, NULL, NULL, &iosb, (PVOID)text,
-                        sizeof(text) - 1, &offset, NULL);
-            ZwFlushBuffersFile(handle, &iosb);
-            ZwClose(handle);
-        }
+    FtEnsureLogDir();
+    RtlInitUnicodeString(&path, FT_LOG_FILE_PATH);
+    InitializeObjectAttributes(&oa, &path,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    if (NT_SUCCESS(ZwCreateFile(&handle,
+                                FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb,
+                                NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+                                FILE_OPEN_IF, FILE_SYNCHRONOUS_IO_NONALERT,
+                                NULL, 0))) {
+        offset.QuadPart = FILE_WRITE_TO_END_OF_FILE;
+        ZwWriteFile(handle, NULL, NULL, NULL, &iosb, (PVOID)text,
+                    sizeof(text) - 1, &offset, NULL);
+        ZwFlushBuffersFile(handle, &iosb);
+        ZwClose(handle);
     }
 }
 

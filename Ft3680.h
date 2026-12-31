@@ -222,7 +222,12 @@ NTSTATUS BbOpenTarget(_In_ WDFDEVICE Device, _In_ PDEVICE_CONTEXT Ctx, _In_ PCM_
 NTSTATUS BbExecute(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG EntryCount, _In_ const SPB_TRANSFER_DIRECTION* Dirs, _In_ PUCHAR* Bufs, _In_ const ULONG* Lens);
 NTSTATUS TlmmInit(_In_ PDEVICE_CONTEXT Ctx);
 
+/* Unified firmware/log paths (best-effort log directory under ProgramData; never C:\ root). */
+#define FT_LOG_DIR_PATH       L"\\??\\C:\\ProgramData\\FT3680"
+#define FT_LOG_FILE_PATH      L"\\??\\C:\\ProgramData\\FT3680\\ft3680.log"
+
 /* Ft3680.c (chip layer + logging) */
+VOID FtEnsureLogDir(VOID);
 VOID FtLog(_In_ PDEVICE_CONTEXT Ctx, _In_ PCSTR Format, ...);
 NTSTATUS FtChipBringUp(_In_ PDEVICE_CONTEXT Ctx);
 NTSTATUS FtChipWaitValid(_In_ PDEVICE_CONTEXT Ctx);

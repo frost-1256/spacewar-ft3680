@@ -12,8 +12,10 @@
     ecclen_max 128 KiB, eccok 0xA5, upgsts_boot 0x01,
     length_coefficient 4, spi_pe 0, ecc_delay 5}:
 
-      1. The FW image is read from C:\ft3680_fw.bin (the raw
-         FT3680_WXN_M146_V27 app image, 119284 bytes).
+      1. The FW image is read from
+         \SystemRoot\System32\drivers\Firmware\FT3680\ft3680_fw.bin
+         (falling back to legacy C:\ft3680_fw.bin if not found), the raw
+         FT3680_WXN_M146_V27 app image, 119284 bytes.
       2. The PRAM app size is parsed from the image itself
          (offset 0x100: BE16 code_len + BE16 complement;
          size = code_len * 4).
@@ -42,29 +44,47 @@
 #define FT_FW_APP_INFO_OFFSET     0x100
 #define FT_FW_LENGTH_COEFFICIENT  4
 #define FT_FW_ECC_DELAY_MS        5
+#define FT_FW_PATH_PRIMARY        L"\\SystemRoot\\System32\\drivers\\Firmware\\FT3680\\ft3680_fw.bin"
+#define FT_FW_PATH_LEGACY         L"\\DosDevices\\C:\\ft3680_fw.bin"
 
 static NTSTATUS
-FtFwLoadImage(_Out_ PUCHAR* Image, _Out_ ULONG* ImageLen)
+FtFwLoadImage(_Out_ PUCHAR* Image, _Out_ ULONG* ImageLen, _Out_ PCWSTR* LoadedPath)
 {
-    UNICODE_STRING path;
-    OBJECT_ATTRIBUTES oa;
+    static const PCWSTR paths[2] = { FT_FW_PATH_PRIMARY, FT_FW_PATH_LEGACY };
     HANDLE handle = NULL;
     IO_STATUS_BLOCK iosb;
     FILE_STANDARD_INFORMATION info;
     PUCHAR buf = NULL;
-    NTSTATUS status;
+    NTSTATUS status = STATUS_OBJECT_NAME_NOT_FOUND;
     LARGE_INTEGER offset;
     ULONG len;
+    ULONG i;
 
     *Image = NULL;
     *ImageLen = 0;
+    *LoadedPath = NULL;
 
-    RtlInitUnicodeString(&path, L"\\DosDevices\\C:\\ft3680_fw.bin");
-    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
-                               NULL, NULL);
-    status = ZwCreateFile(&handle, GENERIC_READ | SYNCHRONIZE, &oa, &iosb,
-                          NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
-                          FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    for (i = 0; i < 2; i++) {
+        UNICODE_STRING path;
+        OBJECT_ATTRIBUTES oa;
+
+        RtlInitUnicodeString(&path, paths[i]);
+        InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                                   NULL, NULL);
+        status = ZwCreateFile(&handle, GENERIC_READ | SYNCHRONIZE, &oa, &iosb,
+                              NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+                              FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+                              NULL, 0);
+        if (NT_SUCCESS(status)) {
+            *LoadedPath = paths[i];
+            break;
+        }
+        handle = NULL;
+        if (status != STATUS_OBJECT_NAME_NOT_FOUND &&
+            status != STATUS_OBJECT_PATH_NOT_FOUND) {
+            return status;
+        }
+    }
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -222,18 +242,19 @@ FtFwDownload(_In_ PDEVICE_CONTEXT Ctx)
 {
     PUCHAR image = NULL;
     PUCHAR scratch = NULL;
+    PCWSTR loadedPath = NULL;
     ULONG imageLen = 0;
     ULONG appSize;
     USHORT codeLen, codeLenN;
     NTSTATUS status;
     int attempt;
 
-    status = FtFwLoadImage(&image, &imageLen);
+    status = FtFwLoadImage(&image, &imageLen, &loadedPath);
     if (!NT_SUCCESS(status)) {
-        FtLog(Ctx, "fw: cannot load C:\\ft3680_fw.bin -> 0x%08X", status);
+        FtLog(Ctx, "fw: cannot load ft3680_fw.bin (primary/legacy) -> 0x%08X", status);
         return status;
     }
-    FtLog(Ctx, "fw: image loaded, %lu bytes", imageLen);
+    FtLog(Ctx, "fw: image loaded from %S, %lu bytes", loadedPath, imageLen);
 
     codeLen = (USHORT)((image[FT_FW_APP_INFO_OFFSET] << 8) |
                        image[FT_FW_APP_INFO_OFFSET + 1]);
