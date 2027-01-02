@@ -679,49 +679,87 @@ FtEvtTouchWorkItem(_In_ WDFWORKITEM WorkItem)
     PDEVICE_CONTEXT ctx = DeviceGetContext(WdfWorkItemGetParentObject(WorkItem));
     ULONG drain = 0;
 
-    /* DT2W gesture mode: pure interrupt-driven read of 0xD0 / 0xD3 at PASSIVE_LEVEL. */
+    /* DT2W gesture mode: pure interrupt-driven read of 0xD0 / 0xD3 at PASSIVE_LEVEL.
+       Avoid synchronous disk I/O (FtLog -> ZwFlushBuffersFile) on intermediate
+       single taps or before re-arming: during Modern Standby / DeepStandby,
+       waking UFS for a log flush stalls TouchWorkItem long enough to drop the
+       second tap of a double-tap. Drain TouchReadAgain so back-to-back tap IRQs
+       are never discarded. */
     if (InterlockedCompareExchange(&ctx->GestureMode, 0, 0) != 0) {
-        UCHAR gestureId = 0;
-        UCHAR pointNum = 0;
-        NTSTATUS gst;
-        FT_GESTURE_ACTION action;
+        ULONG gestureDrain = 0;
 
-        InterlockedExchange(&ctx->TouchReadAgain, 0);
-        gst = FtReadGestureId(ctx, &gestureId, &pointNum);
-        if (NT_SUCCESS(gst)) {
-            ULONGLONG nowMs = (KeQueryInterruptTime() / 10000ULL) + 1ULL;
-            ULONGLONG prevMs = ctx->LastSingleTapMs;
-            InterlockedExchange(&ctx->LastGestureId, (LONG)gestureId);
-            action = FtDt2wEvaluateGestureWithTime(
-                gestureId,
-                nowMs,
-                &ctx->LastSingleTapMs,
-                (ULONG)InterlockedCompareExchange(&ctx->ProximityPocketGuard, 0, 0),
-                (ULONG)InterlockedCompareExchange(&ctx->PocketNear, 0, 0));
-            FtLog(ctx, "dt2w: gesture irq id=0x%02X pts=%u dt=%llu action=%d pocketNear=%ld",
-                  gestureId, pointNum,
-                  (prevMs != 0ULL && nowMs >= prevMs) ? (nowMs - prevMs) : 0ULL,
-                  (int)action,
-                  InterlockedCompareExchange(&ctx->PocketNear, 0, 0));
+        for (;;) {
+            UCHAR gestureId = 0;
+            UCHAR pointNum = 0;
+            NTSTATUS gst;
+            FT_GESTURE_ACTION action;
+            ULONGLONG nowMs;
+            ULONGLONG prevMs;
+            ULONGLONG dtMs;
+            UCHAR rearm[2] = { FT_DT2W_REG_GESTURE_EN, 0x01 };
 
-            if (action == FT_GESTURE_ACTION_BLOCKED_POCKET) {
-                LONG blocked = InterlockedIncrement(&ctx->PocketBlockedCount);
-                UCHAR rearm[2] = { FT_DT2W_REG_GESTURE_EN, 0x01 };
-                FtLog(ctx, "dt2w: blocked by proximity (count=%ld)", blocked);
-                (VOID)FtBusWrite(ctx, rearm, sizeof(rearm));
-            } else if (action == FT_GESTURE_ACTION_WAKE) {
-                LONG wakes = InterlockedIncrement(&ctx->WakeCount);
-                UCHAR rearm[2] = { FT_DT2W_REG_GESTURE_EN, 0x01 };
-                FtLog(ctx, "dt2w: waking display (count=%ld)", wakes);
-                PoSetSystemState(ES_DISPLAY_REQUIRED | ES_USER_PRESENT);
-                (VOID)FtBusWrite(ctx, rearm, sizeof(rearm));
-            } else {
-                UCHAR rearm[2] = { FT_DT2W_REG_GESTURE_EN, 0x01 };
-                (VOID)FtBusWrite(ctx, rearm, sizeof(rearm));
+            InterlockedExchange(&ctx->TouchReadAgain, 0);
+            if (ctx->HardwareStopping ||
+                InterlockedCompareExchange(&ctx->GestureMode, 0, 0) == 0) {
+                break;
             }
-        } else {
-            FtLog(ctx, "dt2w: gesture read skipped st=0x%08X", gst);
+
+            nowMs = (KeQueryInterruptTime() / 10000ULL) + 1ULL;
+            gst = FtReadGestureId(ctx, &gestureId, &pointNum);
+            if (NT_SUCCESS(gst)) {
+                LONG pocketNear = InterlockedCompareExchange(&ctx->PocketNear, 0, 0);
+                prevMs = ctx->LastSingleTapMs;
+                dtMs = (prevMs != 0ULL && nowMs >= prevMs) ? (nowMs - prevMs) : 0ULL;
+                InterlockedExchange(&ctx->LastGestureId, (LONG)gestureId);
+                action = FtDt2wEvaluateGestureWithTime(
+                    gestureId,
+                    nowMs,
+                    &ctx->LastSingleTapMs,
+                    (ULONG)InterlockedCompareExchange(&ctx->ProximityPocketGuard, 0, 0),
+                    (ULONG)pocketNear);
+
+                KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                           "FT3680: dt2w: gesture irq id=0x%02X pts=%u dt=%llu action=%d pocketNear=%ld\n",
+                           gestureId, pointNum, dtMs, (int)action, pocketNear));
+
+                if (action == FT_GESTURE_ACTION_WAKE) {
+                    LONG wakes = InterlockedIncrement(&ctx->WakeCount);
+                    PoSetSystemState(ES_DISPLAY_REQUIRED | ES_USER_PRESENT);
+                    (VOID)FtBusWrite(ctx, rearm, sizeof(rearm));
+                    FtLog(ctx, "dt2w: waking display (count=%ld id=0x%02X dt=%llu)",
+                          wakes, gestureId, dtMs);
+                    break;
+                } else if (action == FT_GESTURE_ACTION_BLOCKED_POCKET) {
+                    LONG blocked = InterlockedIncrement(&ctx->PocketBlockedCount);
+                    UNREFERENCED_PARAMETER(blocked);
+                    (VOID)FtBusWrite(ctx, rearm, sizeof(rearm));
+                    KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                               "FT3680: dt2w: blocked by proximity (count=%ld)\n",
+                               blocked));
+                } else {
+                    (VOID)FtBusWrite(ctx, rearm, sizeof(rearm));
+                }
+            } else {
+                KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                           "FT3680: dt2w: gesture read skipped st=0x%08X\n", gst));
+            }
+
+            if (InterlockedCompareExchange(&ctx->TouchReadAgain, 0, 0) != 0 &&
+                ++gestureDrain < 8 && !ctx->HardwareStopping &&
+                InterlockedCompareExchange(&ctx->GestureMode, 0, 0) != 0) {
+                continue;
+            }
+
+            InterlockedExchange(&ctx->TouchReadInFlight, 0);
+            if (InterlockedCompareExchange(&ctx->TouchReadAgain, 0, 0) != 0 &&
+                ++gestureDrain < 8 && !ctx->HardwareStopping &&
+                InterlockedCompareExchange(&ctx->GestureMode, 0, 0) != 0 &&
+                InterlockedCompareExchange(&ctx->TouchReadInFlight, 1, 0) == 0) {
+                continue;
+            }
+            return;
         }
+
         InterlockedExchange(&ctx->TouchReadInFlight, 0);
         return;
     }

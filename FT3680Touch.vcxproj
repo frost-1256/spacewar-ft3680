@@ -62,7 +62,7 @@
     </DriverSign>
     <Inf>
       <DateStamp>12/31/2026</DateStamp>
-      <TimeStamp>24.0.0.9</TimeStamp>
+      <TimeStamp>24.0.0.10</TimeStamp>
     </Inf>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">
@@ -75,7 +75,7 @@
     </DriverSign>
     <Inf>
       <DateStamp>12/31/2026</DateStamp>
-      <TimeStamp>24.0.0.9</TimeStamp>
+      <TimeStamp>24.0.0.10</TimeStamp>
     </Inf>
   </ItemDefinitionGroup>
   <ItemGroup>
