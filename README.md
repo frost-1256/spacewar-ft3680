@@ -4,8 +4,8 @@ A Windows KMDF touchscreen driver for the **FocalTech FT3680** controller in the
 **Nothing Phone (1)** (codename `spacewar`, SM7325), for Windows 11 ARM64 running
 via the [Mu-Silicium](https://github.com/frost-1256/Mu-Silicium) UEFI port.
 
-Tap, release, long-press (press-and-hold), and 10-point multi-touch work.
-Verified on real hardware (10-point HID descriptor fixed in `v24.0.0.8`).
+Tap, release, long-press (press-and-hold), 10-point multi-touch (`v24.0.0.8`), and Double-Tap-to-Wake with proximity pocket guard (`v24.0.0.6`) work.
+Live-verified on real Nothing Phone (1) hardware running Windows 11 ARM64 **22H2 and 26H2 (`26300.10253`)** (`v24.0.0.9`).
 
 ## Why this driver looks the way it does
 
@@ -66,7 +66,7 @@ Highlights:
 
 ## Requirements
 
-- Windows 11 ARM64 (23H2) on spacewar with the `ACPI\FTSX3680` device present
+- Windows 11 ARM64 (**22H2 & 26H2 `26300.10253` live-verified**) on spacewar with the `ACPI\FTSX3680` device present
   (the spacewar DSDT in [Silicium-ACPI](https://github.com/frost-1256/Silicium-ACPI)
   provides it), **testsigning enabled**.
 - `C:\Windows\System32\drivers\Firmware\FT3680\ft3680_fw.bin` (legacy fallback:
@@ -97,7 +97,7 @@ FT3680Touch.inf /install` or stage it offline with DISM.
 | `Ft3680.c` | Chip layer: reset, boot-ID, bring-up retries, frame parse, file logger |
 | `FtFw.c` | PRAM firmware download (ROM boot flow, ECC check) |
 | `Gpio.c` | TLMM register access and the SPI bit-bang engine |
-| `Spb.c` | SPB target handling (kept for diagnosis; the bit-bang path is authoritative) |
+| `Spb.c` | Native 6 MHz hardware SPB SPI (`IOCTL_SPB_FULL_DUPLEX`, primary path on `EpiSpi`/`qcspi7325`) |
 | `Hid.c` | HID descriptor, IOCTL_HID_* handlers, report building |
 | `Ft3680.h` | Shared types and prototypes |
 | `FT3680Touch.inf` | Installs for `ACPI\FTSX3680`, UpperFilters = mshidkmdf |
